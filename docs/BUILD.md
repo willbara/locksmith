@@ -40,14 +40,17 @@ Decrypt. It sends all other files to Encrypt.
 
 ## Build for Windows
 
-On Linux, with 64-bit Wine, `curl` and `python3`:
+On Linux, in an isolated clean checkout with 64-bit Wine, `curl`, `python3`, `sha256sum` and GnuPG:
 
 ```sh
-./packaging/build_windows.sh
+RELEASE_COMMIT=<full-reviewed-commit> RELEASE_SIGNING_KEY=<publisher-fingerprint> ./packaging/build_windows.sh
 ```
 
-The script makes `dist/Locksmith-windows-x64.exe`, one file that runs on Windows 10 1903 or later and
-Windows 11. It also makes a `.sha256` file to send with the `.exe`.
+The script makes `dist/Locksmith-windows-x64.exe` for Windows 10 1903 and later. It checks the
+embedded versions, runs the tests, and signs the digest of the executable and its provenance file.
+Verify `.sha256.asc` against a publisher key obtained independently, then verify the `.sha256` entries.
+The hash alone does not authenticate the publisher. Before distributing, run the two-account NTFS
+check in `packaging/windows/check_private_access.py` on **native Windows**; Wine is not an ACL test.
 
 The script uses the real Windows builds of Python 3.14, Qt, `cryptography` and PyInstaller. These are
 pinned and verified by hash, as in the Linux build. Wine only hosts the build. It runs the test suite
@@ -64,13 +67,15 @@ The files are fully compatible between the Windows and Linux versions. These are
   them). It also keeps copied secrets out of the clipboard history. Windows has no reliable
   unprivileged equivalent of the crash-dump protection, the memory-reading protection or the network
   block. Settings → About shows these as not available. TPM sealing is not available and shows grey.
+- **Private files:** files Locksmith writes get an access list that lets only your account open them.
+  A FAT32 or exFAT drive (most USB sticks) keeps no access lists: encrypted files are saved there as
+  usual, Decrypt asks before it saves anything there, and key backups and keyfiles are refused.
 - **Email:** Locksmith opens a new message and shows the file in Explorer. You attach the file
   yourself, because Windows has no standard way to attach a file automatically.
 - **Settings and keys:** these are in `%LOCALAPPDATA%\locksmith` (the local profile, which does not
   roam). Locksmith 4 kept them in `%APPDATA%`. Locksmith 5 moves them when it starts for the first time.
-- **Code signing:** the `.exe` is not code-signed. Thus Windows SmartScreen shows a warning when the
-  `.exe` runs for the first time ("More info → Run anyway"). Compare the SHA-256 of the `.exe` with the
-  `.sha256` file that you sent with it.
+- **Code signing:** the detached, signed digest is not Authenticode. Windows SmartScreen can still
+  warn. Never bypass a warning based only on a hash shipped alongside the executable.
 
 ## Develop
 

@@ -1636,3 +1636,20 @@ def test_decrypting_to_a_drive_without_permissions_asks_first(tmp_path, window, 
     assert allowed == ([True] if agree else [])
     assert (tmp_path / "enc" / "secret.txt").exists() == agree
     assert not osutil._shared_volumes.get()   # only the worker's own context was changed
+
+
+def test_keys_page_reports_a_failed_save_instead_of_raising(window, monkeypatch):
+    """Deleting a key, removing a contact or marking one checked runs on the UI thread: a save that fails
+    (keys.json unreadable, changed on disk, locked by another process) must show an error, not escape."""
+    from locksmith.core.errors import LocksmithError
+    store, page = window.store, window.keys
+    ident = store.generate("me")
+    contact = store.add_contact("bob", store.generate("bob-key").key_text)
+
+    def refuse():
+        raise LocksmithError("The key store changed on disk.")
+    monkeypatch.setattr(store, "save", refuse)
+    page._delete_identity(ident)
+    page._delete_contact(contact)
+    assert [a for a in window.asked if a.startswith("ERROR")] == ["ERROR: The key store changed on disk."] * 2
+    assert ident in store.identities and contact in store.contacts

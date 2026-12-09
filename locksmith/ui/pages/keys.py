@@ -279,7 +279,7 @@ class KeysPage(Page):
             else:
                 c = self.store.add_contact(name.text(), key.text())
                 done = f"Added {c.name}"
-        except LocksmithError as e:
+        except (LocksmithError, OSError) as e:
             dialogs.error(str(e))
             return
         self.reload(True)
@@ -315,7 +315,11 @@ class KeysPage(Page):
                           "fingerprint. If it still differs, the key you saved may not be theirs: don't rely on it "
                           "until you find out why.", "Fingerprints don't match")
             return
-        self.store.mark_checked(contact)
+        try:
+            self.store.mark_checked(contact)
+        except (LocksmithError, OSError) as e:
+            dialogs.error(str(e), "Nothing was changed")
+            return
         self.reload()
         toast(f"{contact.name}'s fingerprint matches. Marked as checked.", "fingerprint")
 
@@ -558,11 +562,19 @@ class KeysPage(Page):
         if dialogs.confirm(f"Delete “{ident.name}”?",
                            "Files encrypted to this identity can no longer be opened unless you have a "
                            "backup.", ok="Delete"):
-            self.store.remove_identity(ident)
+            try:
+                self.store.remove_identity(ident)
+            except (LocksmithError, OSError) as e:
+                dialogs.error(str(e), "Nothing was deleted")
+                return
             self.reload()
             toast("Identity deleted", "trash")
 
     def _delete_contact(self, c):
         if dialogs.confirm(f"Remove {c.name}?", "You can add them again later.", ok="Remove"):
-            self.store.remove_contact(c)
+            try:
+                self.store.remove_contact(c)
+            except (LocksmithError, OSError) as e:
+                dialogs.error(str(e), "Nothing was removed")
+                return
             self.reload()

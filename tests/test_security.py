@@ -545,6 +545,25 @@ def test_damaged_keystore_never_crashes_or_loses_data(tmp_path, content):
         assert any(p.name.startswith("keys.json.unreadable-") for p in d.iterdir()) or content.startswith("{")
 
 
+def test_unopenable_keystore_shows_a_problem_and_is_never_overwritten(tmp_path, monkeypatch):
+    store = keys.KeyStore(tmp_path)
+    store.generate("me")
+    before = store.path.read_bytes()
+    real = Path.read_bytes
+
+    def denied(self):
+        if self.name == "keys.json":
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return real(self)
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    again = keys.KeyStore(tmp_path)   # used to raise out of the main window's constructor
+    assert again.identities == [] and "could not be opened" in again.problem
+    with pytest.raises(LocksmithError, match="Nothing was saved"):   # the Keys page shows LocksmithError
+        again.generate("other")
+    monkeypatch.undo()
+    assert store.path.read_bytes() == before
+
+
 def test_keystore_tolerates_newer_fields(tmp_path):
     store = keys.KeyStore(tmp_path)
     store.generate("me")

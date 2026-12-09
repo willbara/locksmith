@@ -679,6 +679,13 @@ class KeyStore:
             return
         try:
             raw = self.path.read_bytes()
+        except OSError as e:
+            # Such as a keys.json left owned by root: show why, never crash the window. Saving reads the file
+            # again first, so nothing is written over it while it stays unreadable.
+            self.problem = (f"Your key file {self.path} could not be opened ({e.strerror or e}). Your keys were "
+                            "not loaded. Fix its permissions, then restart Locksmith.")
+            return
+        try:
             self._revision = hashlib.sha256(raw).digest()
             data = json.loads(raw)
             if not isinstance(data, dict):
@@ -722,6 +729,9 @@ class KeyStore:
                 current = hashlib.sha256(self.path.read_bytes()).digest()
             except FileNotFoundError:
                 current = None
+            except OSError as e:
+                raise LocksmithError(f"Your key file {self.path} could not be opened ({e.strerror or e}). Nothing "
+                                     "was saved.") from e
             if current != self._revision:
                 raise LocksmithError("The key store changed on disk. Restart Locksmith before editing keys.")
             write_secret_file(self.path, encoded)

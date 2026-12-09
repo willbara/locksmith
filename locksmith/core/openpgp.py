@@ -375,14 +375,28 @@ def _flags(sig: Signature) -> int | None:
     return value[0][0] if value and value[0] else None
 
 
-def parse_key(data: bytes) -> Certificate:
+def _current(sig: Signature, now: int) -> bool:
+    values = sig.subpackets.get(SP_SIG_EXPIRES, [])
+    if not values:
+        return True
+    if len(values) != 1 or len(values[0]) != 4:
+        return False
+    seconds = int.from_bytes(values[0], "big")
+    return not seconds or now < sig.created + seconds
+
+
+def parse_key(data: bytes, now: int | None = None) -> Certificate:
     """A transferable public key (binary or armored), with only the self-signatures that verify."""
     try:
         pkts = packets(_armored(data, "PUBLIC KEY BLOCK"))
         _need(pkts and pkts[0].tag == TAG_PUBKEY)
         primary = _parse_key(pkts[0].body)
         cert = Certificate(primary)
+        now = int(time.time()) if now is None else now
         newest_self = None
+        certifications = {}
+        revoked_ids = set()
+        fingerprints = {primary.fingerprint}
         component: object = primary   # what the following signatures are about
         for pkt in pkts[1:]:
             if pkt.tag == TAG_USERID:
@@ -392,8 +406,12 @@ def parse_key(data: bytes) -> Certificate:
             elif pkt.tag == TAG_PUBSUB:
                 try:
                     component = _parse_key(pkt.body)
+                    _need(component.fingerprint not in fingerprints)
+                    fingerprints.add(component.fingerprint)
                 except LocksmithError:
                     component = None   # a subkey of a kind we don't take: only its signatures are skipped
+            elif pkt.tag == TAG_PUBKEY:
+                raise _Bad()  # exactly one transferable certificate
             elif pkt.tag == TAG_SIG:
                 try:
                     sig = _parse_signature(pkt.body)
@@ -410,27 +428,31 @@ def parse_key(data: bytes) -> Certificate:
                             primary.revoked = True
                         elif newest_self is None or sig.created >= newest_self.created:
                             newest_self = sig
-                elif isinstance(component, bytes) and sig.sig_type in CERTIFICATIONS:
+                elif isinstance(component, bytes) and sig.sig_type in (*CERTIFICATIONS, CERT_REVOCATION):
                     h.update(primary.hashed_form + b"\xb4" + struct.pack(">I", len(component)) + component)
                     if _check(primary, sig, h):
-                        name = component.decode("utf-8", "replace")
-                        if name not in cert.user_ids:
-                            cert.user_ids.append(name)
-                        if newest_self is None or sig.created >= newest_self.created:
-                            newest_self = sig
+                        if sig.sig_type == CERT_REVOCATION:
+                            revoked_ids.add(component)
+                        elif component not in certifications or sig.created >= certifications[component].created:
+                            certifications[component] = sig
                 elif isinstance(component, Key) and component is not primary:
-                    _subkey_signature(cert, component, sig)
+                    _subkey_signature(cert, component, sig, now)
             # Trust, marker and other packets are skipped.
     except _Bad:
         raise LocksmithError(_BAD_KEY) from None
-    if newest_self is None:
+    for uid, certification in certifications.items():
+        if uid not in revoked_ids and _current(certification, now):
+            cert.user_ids.append(uid.decode("utf-8", "replace"))
+            if newest_self is None or certification.created > newest_self.created:
+                newest_self = certification
+    if newest_self is None or not _current(newest_self, now):
         raise LocksmithError("This OpenPGP key has no valid self-signature, so nothing shows it is complete and "
                              "unaltered.")
     primary.flags, primary.expires = _flags(newest_self), _key_expiry(primary, newest_self)
     return cert
 
 
-def _subkey_signature(cert: Certificate, subkey: Key, sig: Signature):
+def _subkey_signature(cert: Certificate, subkey: Key, sig: Signature, now: int):
     primary = cert.primary
     if sig.sig_type == SUBKEY_REVOCATION:
         if _check(primary, sig, _subkey_hash(primary, subkey, sig)):
@@ -443,7 +465,12 @@ def _subkey_signature(cert: Certificate, subkey: Key, sig: Signature):
         # packets would bring back a signing flag or lift an expiry the owner has since set.
         return
     flags = _flags(sig)
-    if flags is not None and flags & FLAG_SIGN:
+    subkey.bound_at = sig.created
+    if subkey in cert.subkeys:
+        cert.subkeys.remove(subkey)
+    if not _current(sig, now):
+        return
+    if flags is None or flags & FLAG_SIGN:
         # A signing subkey must sign its primary back, or anyone could claim someone else's
         # signing key as their subkey (RFC 9580 §5.2.3.34).
         back = None
@@ -452,7 +479,7 @@ def _subkey_signature(cert: Certificate, subkey: Key, sig: Signature):
                 emb = _parse_signature(value)
             except (LocksmithError, _Bad):
                 continue
-            if emb.sig_type == PRIMARY_BINDING and _check(subkey, emb, _subkey_hash(primary, subkey, emb)):
+            if emb.sig_type == PRIMARY_BINDING and _current(emb, now) and _check(subkey, emb, _subkey_hash(primary, subkey, emb)):
                 back = emb
         if back is None:
             return
@@ -527,7 +554,7 @@ def verify_file(path: Path, signature: bytes, key: bytes, now: int | None = None
                 cancel: threading.Event | None = None) -> Verified:
     """Check ``path`` against a detached OpenPGP signature made by ``key`` (one transferable public
     key, binary or armored). Raises LocksmithError with the reason unless it is valid."""
-    cert = parse_key(key)
+    cert = parse_key(key, now)
     sig = parse_signature(signature)
     primary = cert.primary
     candidates = [primary, *cert.subkeys]

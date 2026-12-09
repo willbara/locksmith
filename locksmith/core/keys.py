@@ -749,14 +749,11 @@ class KeyStore:
         return self._add(ident)
 
     def _add(self, ident: Identity) -> Identity:
-        """Add a new identity and save it. If the save fails, it is taken out again: an identity that
-        exists only in memory can be chosen as a recipient, and its private key is gone after a restart."""
+        """Add a new identity and save it. Only called inside @_transaction, which keeps it out of the store
+        if the save fails: an identity only in memory could be chosen as a recipient, and its private key
+        would be gone after a restart."""
         self.identities.append(ident)
-        try:
-            self.save()
-        except BaseException:
-            self.identities.remove(ident)
-            raise
+        self.save()
         return ident
 
     @_transaction
@@ -768,22 +765,16 @@ class KeyStore:
             return ident
         was_locked, was_sealed = ident.is_locked, ident.is_sealed
         raw = ident.private_raw(passphrase) + MLKEM768PrivateKey.generate().private_bytes_raw()
-        # Build the upgrade on a copy and apply it only once every step has succeeded:
-        # if the TPM refuses the new seal, the identity must not be left holding the
-        # key unsealed, where the next save of anything would write it to disk.
+        # A fresh copy with no stored key, so nothing of the old one is left beside the new. If the TPM
+        # refuses the new seal or the save fails, @_transaction keeps the identity as it was.
         new = replace(ident, public=encode_public(public_from_private(raw)),
                       private=None, locked=None, sealed=None, sealed_locked=False)
         self._store_private(new, raw, passphrase if was_locked else None)
         self._remember_verify(new, raw)
         if was_sealed:
             self._seal(new)
-        old = replace(ident)
         _assign(ident, new)
-        try:
-            self.save()
-        except BaseException:
-            _assign(ident, old)  # the save is atomic, so the file still holds the old identity
-            raise
+        self.save()
         return ident
 
     @_transaction
@@ -795,13 +786,8 @@ class KeyStore:
         self._store_private(changed, raw, new)
         if was_sealed:
             self._seal(changed)
-        old = replace(ident)
         _assign(ident, changed)
-        try:
-            self.save()
-        except BaseException:
-            _assign(ident, old)   # the save is atomic, so the file still holds the old identity
-            raise
+        self.save()
         return ident
 
     @property

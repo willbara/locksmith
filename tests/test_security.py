@@ -677,6 +677,20 @@ def test_failed_upgrade_of_sealed_identity_changes_nothing(tmp_path, monkeypatch
     assert reloaded.private_raw(passphrase)
 
 
+@pytest.mark.parametrize("change", ["generate", "set_passphrase", "remove_identity"])
+def test_failed_save_leaves_the_store_as_it_was(tmp_path, monkeypatch, change):
+    """@_transaction alone undoes every change whose save fails: no method keeps its own rollback."""
+    store = keys.KeyStore(tmp_path)
+    ident = store.generate("me")
+    before = [dataclasses.asdict(i) for i in store.identities]
+    monkeypatch.setattr(keys, "write_secret_file", lambda *a: _refuse())
+    with pytest.raises(LocksmithError):
+        {"generate": lambda: store.generate("other"),
+         "set_passphrase": lambda: store.set_passphrase(ident, None, "pass"),
+         "remove_identity": lambda: store.remove_identity(ident)}[change]()
+    assert [dataclasses.asdict(i) for i in store.identities] == before and store.identities[0] is ident
+
+
 @pytest.mark.parametrize("passphrase", [None, "pass"])
 def test_upgrade_of_sealed_identity_stays_sealed(tmp_path, monkeypatch, passphrase):
     _fake_tpm(monkeypatch)

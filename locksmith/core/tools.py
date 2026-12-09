@@ -719,19 +719,27 @@ def split_file(path: Path, part_size: int, out_dir: Path | None = None) -> list[
     path = Path(path)
     out_dir = Path(out_dir) if out_dir else path.parent
     parts = []
-    with open(path, "rb") as f:
-        n = 1
-        while block := f.read(min(part_size, 4 << 20)):
-            part = out_dir / f"{path.name}.part{n:03d}"
-            with os.fdopen(open_new(part), "wb") as out:  # never overwrites or follows a link
-                left = part_size
-                while block:   # in pieces: a part can be 2 GB
-                    out.write(block)
-                    left -= len(block)
-                    block = f.read(min(left, 4 << 20))
-            copy_zone_identifier(path, part)
-            parts.append(part)
-            n += 1
+    try:
+        with open(path, "rb") as f:
+            n = 1
+            while block := f.read(min(part_size, 4 << 20)):
+                part = out_dir / f"{path.name}.part{n:03d}"
+                fd = open_new(part)  # never overwrites or follows a link
+                parts.append(part)
+                with os.fdopen(fd, "wb") as out:
+                    left = part_size
+                    while block:   # in pieces: a part can be 2 GB
+                        out.write(block)
+                        left -= len(block)
+                        block = f.read(min(left, 4 << 20))
+                copy_zone_identifier(path, part)
+                n += 1
+    except BaseException:
+        # A failed split leaves no parts: a short last part would look complete, and leftovers would make
+        # every retry stop at the same name.
+        for part in parts:
+            part.unlink(missing_ok=True)
+        raise
     return parts
 
 

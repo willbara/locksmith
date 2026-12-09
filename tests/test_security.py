@@ -1256,6 +1256,9 @@ def test_split_never_overwrites(tmp_path):
     with pytest.raises(FileExistsError):
         tools.split_file(src, 1000)
     assert victim.read_bytes() == b"keep me"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["f.locked", "f.locked.part002"]   # part001 removed again
+    victim.unlink()
+    assert len(tools.split_file(src, 1000)) == 3   # so a retry works
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Mark of the Web is a Windows feature")

@@ -24,7 +24,6 @@ DEFAULTS = {
     "bundle": False,
     "armor": False,
     "verify_output": False,
-    "confirm_shred": True,
     "auto_lock": 10,        # minutes of inactivity; 0 = never
     "strip_metadata": False,
     "recovery_data": False,

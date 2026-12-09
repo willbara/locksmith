@@ -96,7 +96,6 @@ class SettingsPage(Page):
             ("strip_metadata", "Remove photo metadata", "Strip location and camera details from images."),
             ("recovery_data", "Add recovery data", "Save a .lpar file that can repair encrypted files later."),
             ("verify_output", "Verify saved encryption outputs", "Read back and authenticate the saved copy."),
-            ("confirm_shred", "Confirm before shredding", ""),
         ):
             t = ToggleRow(title, caption, settings[key])
             t.toggled.connect(lambda on, k=key: self._set(k, on))

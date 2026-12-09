@@ -55,7 +55,7 @@ def run() -> int:
             opts = EncryptOptions(password="pw", chunk_size=64 << 10, **{"kdf": "pbkdf2-sha512",
                                                                        "preset": "fast", **kw})
             out = tmp / "out" / os.urandom(4).hex()
-            enc = engine.encrypt_paths([src], out, opts, verify=True, require_directory_sync=False)
+            enc = engine.encrypt_paths([src], out, opts, verify=True)
             res = engine.decrypt_path(enc, out / "dec", DecryptKeys(password="pw"))
             assert res.path.read_bytes() == data, "decrypted data differs"
         return go

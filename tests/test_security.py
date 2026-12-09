@@ -289,24 +289,23 @@ def test_folder_with_absolute_symlink_still_recoverable(tmp_path, needs_symlinks
     assert (res.path / "data.txt").read_text() == "keep me"
     assert (res.path / "rel-link").read_text() == "keep me"
     assert res.skipped == ["proj/abs-link"]
-    assert not res.complete  # the source is the only copy of the skipped link
 
 
-@pytest.mark.parametrize("kind", ["file", "dir", "bundle"])
-def test_decrypt_complete_only_when_restored_and_flushed(tmp_path, monkeypatch, kind):
-    src = tmp_path / "src"
-    (src / "folder" / "sub").mkdir(parents=True)
-    (src / "folder" / "sub" / "a.txt").write_text("a", encoding="utf-8")
-    (src / "b.txt").write_text("b", encoding="utf-8")
-    paths = {"file": [src / "b.txt"], "dir": [src / "folder"], "bundle": [src / "folder", src / "b.txt"]}[kind]
-    enc = engine.encrypt_paths(paths, tmp_path / "enc", EncryptOptions(password="pw", **FAST))
-    assert engine.decrypt_path(enc, tmp_path / "ok", PW).complete is (not osutil.IS_WINDOWS)
+@pytest.mark.parametrize("fmt", ["locked", "age"])
+def test_unconfirmed_folder_sync_never_fails_a_saved_output(tmp_path, monkeypatch, fmt):
+    """A folder sync that can't be confirmed used to raise after the output was saved, so the user saw an
+    error and every retry left another copy. Originals are always kept, so it is only best effort."""
+    from locksmith.core import age
+    src = tmp_path / "a.txt"
+    src.write_text("a", encoding="utf-8")
     monkeypatch.setattr(engine, "fsync_dir", lambda p: False)
-    assert not engine.decrypt_path(enc, tmp_path / "no-dir-sync", PW).complete
-    if kind != "file":
-        monkeypatch.setattr(engine, "fsync_dir", lambda p: True)
-        monkeypatch.setattr(engine, "fsync_tree", lambda p: False)
-        assert not engine.decrypt_path(enc, tmp_path / "no-tree-sync", PW).complete
+    if fmt == "age":
+        out = age.encrypt_paths([src], tmp_path / "enc", [], "pw", verify=True, work_factor=10)
+    else:
+        out = engine.encrypt_paths([src], tmp_path / "enc", EncryptOptions(password="pw", **FAST), verify=True)
+    assert [p.name for p in (tmp_path / "enc").iterdir()] == [out.name]
+    if fmt == "locked":
+        assert engine.decrypt_path(out, tmp_path / "dec", PW).path.read_text(encoding="utf-8") == "a"
 
 
 def test_extracted_files_and_folders_are_flushed(tmp_path, monkeypatch):
@@ -316,14 +315,14 @@ def test_extracted_files_and_folders_are_flushed(tmp_path, monkeypatch):
     archive = _tar(tmp_path, [("d", None), ("d/x.txt", b"x"), ("d/e", None), ("d/e/y.txt", b"y")])
     out = tmp_path / "out"
     ext = engine.extract_archive(archive, out)
-    assert ext.flushed is (not osutil.IS_WINDOWS) and not ext.skipped and not ext.renamed
+    assert not ext.skipped and not ext.renamed
     expected = [out, out / "d", out / "d" / "x.txt", out / "d" / "e", out / "d" / "e" / "y.txt"]
     if osutil.IS_WINDOWS:  # folders can't be fsynced there
         expected = [p for p in expected if p.is_file()]
     assert {p.stat().st_ino for p in expected} <= set(synced)
 
 
-def test_members_outside_the_top_folder_block_complete(tmp_path):
+def test_members_outside_the_top_folder_are_reported(tmp_path):
     """A crafted "dir" file with entries beside its top folder: those are discarded, so reported."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -336,7 +335,7 @@ def test_members_outside_the_top_folder_block_complete(tmp_path):
     evil = _forge(tmp_path, frames, {"name": "folder", "kind": "dir", "comp": "none"})
     res = engine.decrypt_path(evil, tmp_path / "out", PW)
     assert (res.path / "a.txt").read_bytes() == b"x"
-    assert "stray.txt" in res.skipped and not res.complete
+    assert "stray.txt" in res.skipped
 
 
 # ── option validation: nothing unreadable may ever be written ────────────────
@@ -1284,7 +1283,7 @@ def test_pasted_files_and_folders_are_written_like_decrypted_files(tmp_path, mon
     out = tmp_path / "not" / "there yet"
     res = engine.decrypt_pasted(_pasted(tmp_path, src), out, PW)
     assert res.path == out / "proj" and (out / "proj" / "sub" / "run.exe").read_bytes() == b"MZ"
-    assert res.complete is (not osutil.IS_WINDOWS) and marked == [res.path]
+    assert marked == [res.path]
     from_file = engine.decrypt_path(next((tmp_path / "enc").iterdir()), tmp_path / "from-file", PW)
     assert sorted(p.relative_to(from_file.path) for p in from_file.path.rglob("*")) == \
         sorted(p.relative_to(res.path) for p in res.path.rglob("*"))
@@ -1806,7 +1805,7 @@ def test_disk_guard_checks_each_extracted_member(tmp_path, monkeypatch):
 
 def test_one_unwritable_member_does_not_lose_the_folder(tmp_path):
     """N6: a name valid on Windows (90 CJK characters, 270 UTF-8 bytes) is over Linux's limit.
-    It is skipped and reported; everything else is extracted and the result isn't complete."""
+    It is skipped and reported; everything else is extracted."""
     long_name = "漢" * 90
     archive = _tar(tmp_path, [("d", None), ("d/good.txt", b"good"), (f"d/{long_name}.txt", b"long")])
     ext = engine.extract_archive(archive, tmp_path / "out")
@@ -1838,7 +1837,7 @@ def test_long_member_name_makes_decrypt_incomplete(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "_name_too_long", lambda part: part == long_name)   # as on Linux, everywhere
     res = engine.decrypt_path(enc, tmp_path / "dec", PW)
     assert (res.path / "good.txt").read_text(encoding="utf-8") == "good"
-    assert res.skipped == [f"proj/{long_name}"] and not res.complete
+    assert res.skipped == [f"proj/{long_name}"]
 
 
 def test_member_that_fails_to_be_created_is_skipped(tmp_path, monkeypatch):
@@ -1893,7 +1892,7 @@ def test_case_collision_makes_decrypt_incomplete(tmp_path, monkeypatch):
     enc = engine.encrypt_paths([src], tmp_path / "enc", EncryptOptions(password="pw", **FAST))
     monkeypatch.setattr(engine, "_ignores_case", lambda folder: True)
     res = engine.decrypt_path(enc, tmp_path / "dec", PW)
-    assert len(res.skipped) == 1 and not res.complete
+    assert len(res.skipped) == 1
 
 
 def test_case_probe(tmp_path, monkeypatch):
@@ -2411,7 +2410,7 @@ def test_folder_links_stay_inside_the_kept_folder(tmp_path, needs_symlinks):
     (home / ".ssh" / "id_ed25519").write_text("PRIVATE KEY", encoding="utf-8")
     res = engine.decrypt_path(enc, home, PW)
     assert not os.path.lexists(res.path / "ssh") and not os.path.lexists(res.path / "deep")
-    assert sorted(res.skipped) == ["photos/deep", "photos/ssh"] and not res.complete
+    assert sorted(res.skipped) == ["photos/deep", "photos/ssh"]
     assert all(os.path.islink(res.path / n) for n in ("alias", "sub/up", "sub/top"))   # links inside are kept
     if not osutil.IS_WINDOWS:   # Wine can't follow a relative "../" link
         assert (res.path / "sub" / "up").read_text(encoding="utf-8") == "hello"
@@ -2561,9 +2560,9 @@ def test_names_that_are_not_utf8_can_be_decrypted(tmp_path, folder):
     except OSError:
         pytest.skip("this file system only takes UTF-8 names")
     enc = engine.encrypt_paths([Path(os.fsdecode(src))], tmp_path / "enc", EncryptOptions(password="pw", **FAST),
-                               verify=True, require_directory_sync=False)
+                               verify=True)
     res = engine.decrypt_path(enc, tmp_path / "dec", DecryptKeys(password="pw"))
-    assert res.complete is (not osutil.IS_WINDOWS) and res.path.name == "caf.txt"
+    assert res.path.name == "caf.txt"
     assert (res.path / "inside.txt" if folder else res.path).read_bytes() == b"latin-1 name"
     assert engine.safe_name("a\ud800b.txt") == "ab.txt"   # any lone surrogate, as a crafted file could hold
 

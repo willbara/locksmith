@@ -9,7 +9,7 @@ from ...core import age, compress, engine, kdf, parity, sshkeys, tools
 from ...core.ciphers import SUITES
 from ...core.engine import EncryptOptions
 from ...core.keys import HYBRID_PUBLIC_LEN
-from ...core.osutil import IS_WINDOWS, is_link, shared_volumes_allowed
+from ...core.osutil import is_link, shared_volumes_allowed
 from .. import dialogs
 from ..settings import settings
 from ..widgets import (
@@ -399,11 +399,10 @@ class EncryptPage(Page):
                 if is_age:
                     out = age.encrypt_paths(group, out_dir, age_recipients, opts.password, opts.armor,
                                             progress=sub, cancel=cancel, verify=verify, work_factor=work_factor,
-                                            strip=opts.strip_metadata, hide_name=opts.hide_name, stats=stats,
-                                            require_directory_sync=verify and not IS_WINDOWS)
+                                            strip=opts.strip_metadata, hide_name=opts.hide_name, stats=stats)
                 else:
                     out = engine.encrypt_paths(group, out_dir, opts, progress=sub, cancel=cancel, verify=verify,
-                                               stats=stats, require_directory_sync=verify and not IS_WINDOWS)
+                                               stats=stats)
                 if recovery:
                     parity.create(out, "5", progress=sub, cancel=cancel)
                 finished.append((group, out))   # kept if a later item fails: see _take_finished

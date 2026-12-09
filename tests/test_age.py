@@ -158,7 +158,7 @@ def test_files_and_folders(tmp_path):
     rcpt = [age.Recipient("X25519", public_from_private(sk))]
     src = tmp_path / "report.pdf"
     src.write_bytes(b"%PDF " + os.urandom(100_000))
-    enc = age.encrypt_paths([src], tmp_path / "enc", rcpt, verify=True, require_directory_sync=False)
+    enc = age.encrypt_paths([src], tmp_path / "enc", rcpt, verify=True)
     assert enc.name == "report.pdf.age" and age.is_age_file(enc)
     res = age.decrypt_path(enc, tmp_path / "dec", age.Keys(identities=[sk]))
     assert res.path.name == "report.pdf" and res.path.read_bytes() == src.read_bytes()

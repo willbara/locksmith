@@ -213,9 +213,6 @@ class DecryptResult:
     meta: dict
     data: bytes | None = None
     skipped: list[str] = field(default_factory=list)  # unsafe archive members left out
-    # True only when everything was restored as stored and confirmed on disk, so the
-    # source can be deleted. Anything skipped, renamed or not flushed makes it False.
-    complete: bool = False
     signature: signing.LockedSignature | None = None   # None: the file isn't signed
     # For a validly signed file with a recipient list: "listed" (one of the reader's keys is on
     # it), "not_listed" (opened with a key that isn't) or "password" (opened with a password or
@@ -230,7 +227,6 @@ class DecryptResult:
 class Extraction:
     skipped: list[str] = field(default_factory=list)  # members left out
     renamed: list[str] = field(default_factory=list)  # members written under another name
-    flushed: bool = False                             # every file and folder fsynced
 
 
 # ── small helpers ────────────────────────────────────────────────────────────
@@ -1410,13 +1406,11 @@ def armor_too_large() -> LocksmithError:
 def encrypt_paths(paths: list[Path], out_dir: Path | None, opts: EncryptOptions,
                   bundle_name: str | None = None, progress: Progress | None = None,
                   cancel: threading.Event | None = None, verify: bool = False,
-                  stats: dict | None = None, *, require_directory_sync: bool | None = None) -> Path:
+                  stats: dict | None = None) -> Path:
     """Encrypt one file, one folder, or several items bundled as one archive.
 
     With ``verify``, the written file is read back and every chunk is
-    authenticated and decoded before it is moved into place. Callers that will
-    delete the originals afterwards must pass ``verify=True`` and require directory sync.
-    Readback-only callers which always keep originals may opt out of the sync guarantee.
+    authenticated and decoded before it is moved into place.
 
     With ``opts.strip_metadata``, ``stats`` (if given) receives counts of images
     "stripped" and files left "unchanged" because their format is not supported, and of images
@@ -1483,11 +1477,10 @@ def encrypt_paths(paths: list[Path], out_dir: Path | None, opts: EncryptOptions,
             _verify_written(tmp, head, meta, opts, chk)
         chk.report(1.0, "Done")
         target = publish_new(tmp, target)
-        if not fsync_dir(out_dir) and (verify if require_directory_sync is None else require_directory_sync):
-            raise LocksmithError("Output created but directory sync was not confirmed. Keep the originals.")
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+    fsync_dir(out_dir)
     receipt.remember(target)
     return target
 
@@ -1651,7 +1644,6 @@ def _decrypt_into(f: BinaryIO, total: int, header: dict, raw: bytes, k: _Keys, m
     name = safe_name(meta.get("name") or fallback_name)
     tmp = temp_path(out_dir)
     skipped: list[str] = []
-    complete = True
     space = _DiskGuard(out_dir)
     with scratch.tracked(tmp):  # removed on the next start if this run is killed
         try:
@@ -1701,7 +1693,7 @@ def _decrypt_into(f: BinaryIO, total: int, header: dict, raw: bytes, k: _Keys, m
                             else:
                                 os.chmod(inner, 0o700)
                         for folder in pruned:
-                            ext.flushed = fsync_dir(folder) and ext.flushed
+                            fsync_dir(folder)
                         target = publish_new(inner, target)
                         if inner != staging:
                             ext.skipped += sorted(e.name for e in staging.iterdir())
@@ -1709,7 +1701,6 @@ def _decrypt_into(f: BinaryIO, total: int, header: dict, raw: bytes, k: _Keys, m
                         if staging.exists():
                             scratch.discard(staging)
                 skipped = ext.skipped
-                complete = ext.flushed and not ext.skipped and not ext.renamed
                 tmp.unlink(missing_ok=True)
             else:
                 target = out_dir / name
@@ -1720,12 +1711,11 @@ def _decrypt_into(f: BinaryIO, total: int, header: dict, raw: bytes, k: _Keys, m
                     except (OverflowError, OSError, ValueError):
                         pass
                 target = publish_new(tmp, target)
-            # Complete is only true when both extraction and durability were confirmed.
-            complete = fsync_dir(out_dir) and complete
+            fsync_dir(out_dir)
         except BaseException:
             scratch.discard(tmp)   # plaintext, perhaps of a file whose signature failed: shredded
             raise
-    return DecryptResult(target, meta, skipped=skipped, complete=complete, signature=signature,
+    return DecryptResult(target, meta, skipped=skipped, signature=signature,
                          intent=_intent(meta, signature, k, keys), opened_with_key=k.opened_by is not None)
 
 
@@ -1962,7 +1952,7 @@ def extract_archive(archive: Path, dest: Path, space: _DiskGuard | None = None,
         # ValueError: values tarfile itself cannot handle in a crafted header.
         scratch.discard(dest)
         raise LocksmithError(f"Could not unpack the archive: {e}") from e
-    result.flushed = fsync_tree(dest)
+    fsync_tree(dest)
     return result
 
 

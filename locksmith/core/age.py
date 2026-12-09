@@ -769,10 +769,10 @@ def encrypt_paths(paths: list[Path], out_dir: Path | None, recipients: list[Reci
                   armored: bool = False, bundle_name: str | None = None, progress=None,
                   cancel: threading.Event | None = None, verify: bool = False,
                   work_factor: int = DEFAULT_WORK_FACTOR, strip: bool = False, hide_name: bool = False,
-                  stats: dict | None = None, *, require_directory_sync: bool | None = None) -> Path:
+                  stats: dict | None = None) -> Path:
     """Write one ``.age`` file: a file as it is, a folder or several items as a tar archive
     (``name.tar.age``). With ``verify``, the written file is read back and decrypted with its
-    file key before it is moved into place, as callers that shred the originals need.
+    file key before it is moved into place.
     ``strip`` removes image metadata as for Locksmith files (counts go to ``stats``);
     ``hide_name`` gives the output a random name (age stores no name inside)."""
     from . import engine, metadata, osutil, sharecopy
@@ -835,11 +835,10 @@ def encrypt_paths(paths: list[Path], out_dir: Path | None, recipients: list[Reci
                 key = unwrap(header.stanzas, Keys(passphrase=passphrase)) if passphrase else file_key
                 decrypt_payload(f, engine._NullWriter(), key, cancel)
         target = engine.publish_new(tmp, target)
-        if not engine.fsync_dir(out_dir) and (verify if require_directory_sync is None else require_directory_sync):
-            raise LocksmithError("Output created but directory sync was not confirmed. Keep the originals.")
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+    engine.fsync_dir(out_dir)
     receipt.remember(target)
     return target
 
@@ -881,13 +880,13 @@ def decrypt_path(path: Path, out_dir: Path | None, keys: Keys, progress=None,
         except BaseException:
             scratch.discard(tmp)   # partly decrypted plaintext: shredded
             raise
-    complete = osutil.fsync_dir(out_dir)
+    osutil.fsync_dir(out_dir)
     if mark_untrusted:
         osutil.mark_untrusted(target)
     else:
         osutil.mark_output(path, target, trusted=False)   # age files carry no signature
     report(1.0, "Done")
-    return engine.DecryptResult(target, {"name": target.name, "kind": "file", "format": "age"}, complete=complete)
+    return engine.DecryptResult(target, {"name": target.name, "kind": "file", "format": "age"})
 
 
 def verify_path(path: Path, keys: Keys, progress=None, cancel: threading.Event | None = None):
@@ -936,6 +935,6 @@ def decrypt_pasted(blob: bytes, out_dir: Path, keys: Keys, max_output: int):
         except BaseException:
             scratch.discard(tmp)
             raise
-    complete = osutil.fsync_dir(out_dir)
+    osutil.fsync_dir(out_dir)
     osutil.mark_untrusted(target)
-    return engine.DecryptResult(target, {"name": target.name, "kind": "file", "format": "age"}, complete=complete)
+    return engine.DecryptResult(target, {"name": target.name, "kind": "file", "format": "age"})

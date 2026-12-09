@@ -980,7 +980,7 @@ class ToolsPage(Page):
             dialogs.error(f"{links[0]} is a link. Removing it would leave what it points to in place. Add the file "
                           "or folder it points to instead.", "Can't shred a link")
             return
-        if tools.covered_by(self.store.path, [Path(p) for p in paths]):   # as Encrypt → Shred originals does
+        if tools.covered_by(self.store.path, [Path(p) for p in paths]):
             dialogs.error("Locksmith's own keys are inside one of the items being shredded. Shredding would destroy "
                           "your private keys, and files encrypted to you could never be opened again. Leave that "
                           "folder out.", "Keys would be shredded")

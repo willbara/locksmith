@@ -37,20 +37,6 @@ def test_readback_checks_bytes_before_using_keys(monkeypatch):
         engine._verify_written(None, SimpleNamespace(preamble=b'expected preamble'), {}, None, None)
 
 
-@pytest.mark.parametrize('writer', ['locked', 'age'])
-def test_unconfirmed_sync_keeps_original(tmp_path, monkeypatch, writer):
-    source = tmp_path / 'report'
-    source.write_bytes(b'original')
-    ident = keys.KeyStore(tmp_path / 'keys').generate('test', post_quantum=False)
-    monkeypatch.setattr(engine, 'fsync_dir', lambda _: False)
-    with pytest.raises(LocksmithError, match='sync'):
-        if writer == 'locked':
-            engine.encrypt_paths([source], tmp_path, engine.EncryptOptions(recipients=[ident.public_raw]), verify=True)
-        else:
-            age.encrypt_paths([source], tmp_path, [age.recipient_for(ident.public_raw)], verify=True)
-    assert source.read_bytes() == b'original'
-
-
 def test_removed_link_is_durable_before_publication(tmp_path, monkeypatch, needs_symlinks):
     """A link the extraction filter missed is removed against the published layout, and the folder it was
     removed from is synced before publication, so a crash can't bring it back."""
@@ -68,7 +54,7 @@ def test_removed_link_is_durable_before_publication(tmp_path, monkeypatch, needs
     synced = []
     monkeypatch.setattr(engine, 'fsync_dir', lambda p: synced.append(Path(p)) or True)
     res = engine.decrypt_path(enc, tmp_path / 'dec', engine.DecryptKeys(password='pw'))
-    assert res.skipped == ['photos/sub/esc'] and not res.complete
+    assert res.skipped == ['photos/sub/esc']
     assert not os.path.lexists(res.path / 'sub' / 'esc')
     staged = synced[:synced.index(tmp_path / 'dec')]
     assert any(p.name == 'sub' and p.parent.name == 'photos' for p in staged)
@@ -323,7 +309,7 @@ def test_every_archive_locksmith_writes_can_be_extracted(tmp_path, monkeypatch, 
     for strip in (False, True):
         opts.strip_metadata = strip
         enc = engine.encrypt_paths([folder], tmp_path / f'enc{strip}', opts)
-        assert engine.decrypt_path(enc, tmp_path / f'dec{strip}', engine.DecryptKeys(password='pw')).complete
+        assert not engine.decrypt_path(enc, tmp_path / f'dec{strip}', engine.DecryptKeys(password='pw')).skipped
     deeper = folder / 'sub' / 'more.txt' if limit == 'members' else folder / 'a' / 'b' / 'd' / 'e.txt'
     deeper.parent.mkdir(parents=True, exist_ok=True)
     deeper.write_text('x', encoding='utf-8')

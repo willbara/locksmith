@@ -56,7 +56,7 @@ def _set_password(page, pw="V3ry-Str0ng-Passphrase!"):
         page.confirm.setText(pw)
 
 
-def test_encrypt_shred_decrypt_folder(tmp_path, window):
+def test_encrypt_verify_decrypt_folder(tmp_path, window):
     e, d = window.encrypt, window.decrypt
     src = tmp_path / "src"
     (src / "Folder").mkdir(parents=True)
@@ -71,7 +71,7 @@ def test_encrypt_shred_decrypt_folder(tmp_path, window):
     # Output inside the folder being encrypted is refused and the originals survive.
     e.add_paths([str(src / "Folder")])
     _set_password(e)
-    e.shred.setChecked(True)
+    e.verify_output.setChecked(True)
     e.output._dir = str(src / "Folder" / "out")
     e.output._rebuild()
     e.go.click()
@@ -87,7 +87,7 @@ def test_encrypt_shred_decrypt_folder(tmp_path, window):
     e.output._rebuild()
     e.go.click()
     wait(lambda: e.task is None)
-    assert not (src / "Folder").exists() and not (src / "a.txt").exists()
+    assert (src / "Folder").exists() and (src / "a.txt").exists()
     outs = sorted((tmp_path / "out").glob("*.locked"))
     assert len(outs) == 2
 
@@ -101,7 +101,7 @@ def test_encrypt_shred_decrypt_folder(tmp_path, window):
     assert (tmp_path / "dec" / "a.txt").read_text() == "hello\n"
 
 
-def test_recipients_only_shred_warns(tmp_path, window):
+def test_recipients_only_keeps_original(tmp_path, window):
     from locksmith.core.keys import KeyStore
     e = window.encrypt
     window.store.add_contact("Friend", KeyStore(tmp_path / "friend").generate("f").public)
@@ -111,13 +111,13 @@ def test_recipients_only_shred_warns(tmp_path, window):
     e.mode.setIndex(1)
     for row, _ in e.recipients.rows:
         row.setChecked(True)
-    e.shred.setChecked(True)
+    e.verify_output.setChecked(True)
     e.go.click()
     wait(lambda: e.task is None)
-    assert window.asked[0] == "You won’t be able to open these"
+    assert (tmp_path / "x.txt").read_text() == "x" and (tmp_path / "x.txt.locked").exists()
 
 
-def test_shred_refuses_keyfile_inside_inputs(tmp_path, window):
+def test_verify_keeps_keyfile_inside_inputs(tmp_path, window):
     e = window.encrypt
     vault = tmp_path / "vault"
     vault.mkdir()
@@ -126,16 +126,16 @@ def test_shred_refuses_keyfile_inside_inputs(tmp_path, window):
     key = (vault / "key.bin").read_bytes()
     e.add_paths([str(vault)])
     e.keyfile.set_path(str(vault / "key.bin"))
-    e.shred.setChecked(True)
+    e.verify_output.setChecked(True)
     e.output._dir = str(tmp_path / "out")
     e.output._rebuild()
     assert e.go.isEnabled()
     e.go.click()
     wait(lambda: e.task is None)
-    assert any(a.startswith("ERROR: The keyfile") for a in window.asked)
+    assert not any(a.startswith("ERROR") for a in window.asked)
     assert (vault / "key.bin").read_bytes() == key
     assert (vault / "a.txt").read_text(encoding="utf-8") == "hello\n"
-    assert not list(tmp_path.glob("out/*.locked"))
+    assert list(tmp_path.glob("out/*.locked"))
 
 
 def test_lock_and_panic_clear_secrets(window):
@@ -198,22 +198,21 @@ def test_output_is_durable_before_shred_or_delete(tmp_path, window, monkeypatch)
     (tmp_path / "a.txt").write_text("a", encoding="utf-8")
     e.add_paths([str(tmp_path / "a.txt")])
     _set_password(e)
-    e.shred.setChecked(True)
+    e.verify_output.setChecked(True)
     e.output._dir = str(tmp_path / "enc")
     e.output._rebuild()
     e.go.click()
     wait(lambda: e.task is None)
-    assert events == [("sync", tmp_path / "enc"), ("shred", tmp_path / "a.txt")]
+    assert events == [("sync", tmp_path / "enc")]
 
     events.clear()
     d.add_paths([str(p) for p in (tmp_path / "enc").glob("*.locked")])
     _set_password(d)
-    d.delete_after.setChecked(True)
     d.output._dir = str(tmp_path / "dec")
     d.output._rebuild()
     d.go.click()
     wait(lambda: d.task is None)
-    assert [ev[0] for ev in events] == ["sync", "delete"] and events[0][1] == tmp_path / "dec"
+    assert events == [("sync", tmp_path / "dec")]
     assert (tmp_path / "dec" / "a.txt").read_text(encoding="utf-8") == "a"
 
 
@@ -235,7 +234,6 @@ def test_delete_after_keeps_source_when_items_were_left_out(tmp_path, window, ne
 
     d.add_paths([str(locked)])
     _set_password(d)
-    d.delete_after.setChecked(True)
     d.output._dir = str(tmp_path / "dec")
     d.output._rebuild()
     d.go.click()
@@ -244,7 +242,7 @@ def test_delete_after_keeps_source_when_items_were_left_out(tmp_path, window, ne
     assert (tmp_path / "dec" / "proj" / "data.txt").read_text(encoding="utf-8") == "keep me"
     texts = [lab.text() for lab in d.findChildren(Label)]
     assert any("proj/abs-link" in t for t in texts)
-    assert any("was not deleted" in t for t in texts)
+    assert any("originals and recovery files are kept" in t for t in texts)
 
 
 def test_secret_qr_code_cannot_be_copied_as_an_image(window, monkeypatch):
@@ -267,14 +265,13 @@ def test_shred_refuses_inputs_holding_the_key_store(tmp_path, window):
     keys = window.store.path.read_bytes()
     e.add_paths([str(tmp_path / "config")])
     _set_password(e)
-    e.shred.setChecked(True)
+    e.verify_output.setChecked(True)
     e.output._dir = str(tmp_path / "out")
     e.output._rebuild()
     e.go.click()
     wait(lambda: e.task is None)
-    assert any(a.startswith("ERROR: Locksmith’s own keys") for a in window.asked)
     assert window.store.path.read_bytes() == keys
-    assert not list(tmp_path.glob("out/*.locked"))
+    assert list(tmp_path.glob("out/*.locked"))
 
 
 def test_pasted_folder_reports_left_out_items_and_unverified_note(tmp_path, window, monkeypatch,
@@ -442,6 +439,41 @@ def test_ssh_signature_tool(tmp_path, window, monkeypatch):
     t._ss_verify()
     wait(lambda: t.ss_go.isEnabled() and t.ss_result.text())
     assert t.ss_result.text() == "✕  Not verified" and "made for “file”, not “git”" in t.ss_detail.text()
+
+
+def test_checksum_of_a_previous_file_is_never_shown_for_a_new_one(tmp_path, window, monkeypatch):
+    """Audit M3: choosing another file while a checksum runs discards the result for the first one."""
+    import threading
+
+    from PySide6.QtWidgets import QFileDialog
+
+    from locksmith.core import tools as core_tools
+    t = window.tools
+    first, second = tmp_path / "first.bin", tmp_path / "second.bin"
+    first.write_bytes(b"one")
+    second.write_bytes(b"two")
+    release, started = threading.Event(), threading.Event()
+    real = core_tools.hash_file
+
+    def slow(path, *a, **k):
+        started.set()
+        release.wait(30)
+        return real(path, *a, **k)
+    monkeypatch.setattr(core_tools, "hash_file", slow)
+    chosen = [first]
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (str(chosen[0]), "")))
+    t._pick_hash_file()
+    t.hash_expect.setText(real(first, t.hash_alg.value()))
+    t._compute()
+    wait(started.is_set)
+    chosen[0] = second
+    t._pick_hash_file()
+    release.set()
+    wait(lambda: t.hash_progress.isHidden() or t.hash_go.isEnabled())
+    for _ in range(20):
+        QApplication.processEvents()
+        time.sleep(0.01)
+    assert t.hash_name.text() == "second.bin" and t.hash_out.text() == "" and t.hash_match.text() == ""
 
 
 def test_sign_and_verify_through_the_tools_page(tmp_path, window, monkeypatch):
@@ -684,7 +716,7 @@ def test_shred_refuses_symlinked_inputs(tmp_path, window, needs_symlinks, target
     e.add_paths([str(tmp_path / "plain.txt"), str(link)])
     (tmp_path / "plain.txt").write_text("other\n", encoding="utf-8")
     _set_password(e)
-    e.shred.setChecked(True)
+    e.verify_output.setChecked(True)
     e.output._dir = str(tmp_path / "out")
     e.output._rebuild()
     e.go.click()
@@ -982,7 +1014,9 @@ def test_recovery_data_through_encrypt_and_tools(tmp_path, window, monkeypatch):
     t._rc_repair()
     wait(lambda: t.rc_result.text().startswith("✓"))
     wait(lambda: t._rc_task is None)
-    assert t.rc_result.text() == f"✓  Repaired {enc.name}" and enc.read_bytes() == original
+    repaired = enc.with_name(enc.name + '.repaired')
+    assert t.rc_result.text() == f"✓  Saved {repaired.name}" and repaired.read_bytes() == original
+    assert enc.read_bytes() == damaged
     assert "Repair this file?" in window.asked   # audit A2: the recovery data decides, so it asks first
 
 
@@ -1136,6 +1170,34 @@ def test_age_passphrase_beyond_every_preset_asks_first(tmp_path, window, monkeyp
     assert asked == ["Unusually slow password check"] and d.task is None
 
 
+def test_signature_selection_edit_discards_worker_result(tmp_path, window, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    from locksmith.core import sshsig
+    t = window.tools
+    entered, release = threading.Event(), threading.Event()
+    f, sig = tmp_path / 'document', tmp_path / 'signature'
+    f.write_bytes(b'document')
+    sig.write_bytes(b'signature bytes')
+    t.ss_file, t.ss_sig = f, sig
+    t.ss_key.setText('a public key')
+
+    def verify(*args):
+        entered.set()
+        assert release.wait(5)
+        return SimpleNamespace(fingerprint='a key', key_label='test', namespace='file', hash_algorithm='sha256')
+    monkeypatch.setattr(sshsig, 'verify_file', verify)
+    t._ss_verify()
+    try:
+        wait(entered.is_set, timeout=5)
+        t.ss_namespace.setText('git')
+    finally:
+        release.set()
+    wait(t.ss_go.isEnabled, timeout=5)
+    assert not t.ss_result.text() and not t.ss_detail.text()
+
+
 def test_signature_status_is_a_badge_sender_text_never_is(tmp_path, window):
     """Audit A6: only Locksmith's own status is drawn as a badge; a note claiming "✓ Signed" is a caption."""
     from locksmith.ui.widgets import StatusBadge
@@ -1171,19 +1233,33 @@ def test_share_page_sends_only_encrypted_files(tmp_path, window, monkeypatch):
     s._copy_armor()
     s._copy_file()
     assert sent == [] and QApplication.clipboard().text() == "before"
-    assert sum("isn't a Locksmith or age file" in a for a in window.asked) == 3
+    assert sum("Nothing was shared" in a for a in window.asked) == 3
 
-    enc = tmp_path / "report.pdf.locked"
-    enc.write_bytes(engine.encrypt_bytes(b"x", EncryptOptions(password="pw", **FAST)))
+    enc = engine.encrypt_paths([plain], tmp_path, EncryptOptions(password="pw", **FAST))
     s.set_file(str(enc))
     assert all(b.isEnabled() for b in (*s.file_actions, s.split_btn))
     s._copy_armor()
-    assert QApplication.clipboard().text().startswith(engine.ARMOR_BEGIN)
-    aged = tmp_path / "report.pdf.age"
-    aged.write_bytes(age.VERSION_LINE + b"-> X25519 abc\n")
-    s.set_file(str(aged))
+    wait(lambda: QApplication.clipboard().text().startswith(engine.ARMOR_BEGIN))
+    earlier = tmp_path / "earlier.locked"   # encrypted, but not in this session: checked in full when sent
+    earlier.write_bytes(enc.read_bytes())
+    s.set_file(str(earlier))
+    assert all(b.isEnabled() for b in (*s.file_actions, s.split_btn))
+    QApplication.clipboard().setText("before")
     s._copy_armor()
-    assert QApplication.clipboard().text().startswith(age.ARMOR_BEGIN)   # age stays age
+    wait(lambda: QApplication.clipboard().text().startswith(engine.ARMOR_BEGIN))
+    earlier.write_bytes(enc.read_bytes() + b"notes typed after the ciphertext")
+    aged = tmp_path / "report.pdf.age"
+    aged.write_bytes(age.VERSION_LINE + b"-> X25519 abc\n")   # only the start of an age header
+    for looks_encrypted in (earlier, aged):
+        window.asked.clear()
+        QApplication.clipboard().setText("before")
+        s.set_file(str(looks_encrypted))
+        s._copy_armor()
+        wait(lambda: window.asked)
+        assert QApplication.clipboard().text() == "before" and "nothing was shared" in window.asked[0]
+    s.set_file(str(age.encrypt_paths([plain], tmp_path, [], 'pw', work_factor=10)))
+    s._copy_armor()
+    wait(lambda: QApplication.clipboard().text().startswith(age.ARMOR_BEGIN))
 
 
 def test_signed_files_are_not_addressed_by_default(tmp_path, window):
@@ -1415,14 +1491,14 @@ def test_shredding_keeps_a_photo_that_lost_more_than_metadata(tmp_path, window, 
     e.add_paths([str(plain), str(motion)])
     _set_password(e)
     e.strip.setChecked(True)
-    e.shred.setChecked(True)
+    e.verify_output.setChecked(True)
     e.output._dir = str(tmp_path / "out")
     e.output._rebuild()
     e.go.click()
     wait(lambda: e.task is None)
     assert len(list((tmp_path / "out").glob("*.locked"))) == 2
-    assert not plain.exists() and motion.exists()
-    assert told == ["Some originals were not shredded"]
+    assert plain.exists() and motion.read_bytes().startswith(bytes(buf.data()) + b'ftypmp42')
+    assert not told
 
 
 def test_verify_only_writes_nothing_for_a_pasted_age_message(tmp_path, window, monkeypatch):
@@ -1444,6 +1520,30 @@ def test_verify_only_writes_nothing_for_a_pasted_age_message(tmp_path, window, m
     wait(lambda: d.task is None)
     assert not any(a.startswith("ERROR") for a in window.asked), window.asked
     assert not (tmp_path / "dec").exists() and not list((tmp_path / "home").iterdir())
+
+
+def test_require_checked_signer_refuses_unsigned_and_accepts_own_signature(tmp_path, window):
+    from locksmith.core import engine
+    from locksmith.core.engine import EncryptOptions
+    ident = window.store.generate("Me", post_quantum=True)
+    src = tmp_path / "report.txt"
+    src.write_text("content", encoding="utf-8")
+    fast = dict(kdf="pbkdf2-sha512", preset="fast")
+    unsigned = engine.encrypt_paths([src], tmp_path / "u", EncryptOptions(password="pw", **fast))
+    signed = engine.encrypt_paths([src], tmp_path / "s", EncryptOptions(password="pw", signer=ident.private_raw(),
+                                                                         **fast))
+    d = window.decrypt
+    d.verify_only.setChecked(True)
+    d.require_signer.setChecked(True)
+    for enc, ok in ((unsigned, False), (signed, True)):
+        window.asked.clear()
+        d.files.clear()
+        d.files.add([str(enc)])
+        d.password.setText("pw")
+        d.start()
+        wait(lambda: d.task is None)
+        errors = [a for a in window.asked if a.startswith("ERROR")]
+        assert (not errors) if ok else ("no checked signer" in errors[0]), window.asked
 
 
 def test_new_recovery_data_never_replaces_what_can_still_repair(tmp_path, window, monkeypatch):
@@ -1479,22 +1579,21 @@ def test_a_failed_batch_shows_what_it_finished(tmp_path, window):
     e.add_paths([str(tmp_path / "a.txt"), str(tmp_path / "b.txt")])
     (tmp_path / "b.txt").unlink()
     _set_password(e)
-    e.shred.setChecked(True)
+    e.verify_output.setChecked(True)
     e.go.click()
     wait(lambda: e.task is None)
     assert any(a.startswith("ERROR") and "1 encrypted file finished before this" in a for a in window.asked)
     assert e.files.paths() == [str(tmp_path / "b.txt")] and e.result_box.count() == 1
-    assert not (tmp_path / "a.txt").exists() and (tmp_path / "a.txt.locked").exists()
+    assert (tmp_path / "a.txt").exists() and (tmp_path / "a.txt.locked").exists()
 
     (tmp_path / "junk.locked").write_bytes(b"not a Locksmith file")
     d.add_paths([str(tmp_path / "a.txt.locked"), str(tmp_path / "junk.locked")])
     _set_password(d)
-    d.delete_after.setChecked(True)
     d.go.click()
     wait(lambda: d.task is None)
     assert any(a.startswith("ERROR") and "1 item finished before this" in a for a in window.asked)
     assert d.files.paths() == [str(tmp_path / "junk.locked")] and d.result_box.count() == 1
-    assert (tmp_path / "a.txt").read_text() == "first" and not (tmp_path / "a.txt.locked").exists()
+    assert (tmp_path / "a (1).txt").read_text() == "first" and (tmp_path / "a.txt.locked").exists()
 
 
 def test_closing_the_window_asks_before_stopping_a_job(window, monkeypatch):
@@ -1508,3 +1607,32 @@ def test_closing_the_window_asks_before_stopping_a_job(window, monkeypatch):
     monkeypatch.setattr(dialogs, "confirm", lambda title, *a, **k: True)
     assert window.close() and not task.isRunning()
     assert window.asked.count("Stop the running job?") == 1
+
+
+@pytest.mark.parametrize("agree", [False, True])
+def test_decrypting_to_a_drive_without_permissions_asks_first(tmp_path, window, monkeypatch, agree):
+    """Windows FAT32/exFAT drives keep no access lists: plaintext goes there only once the user agrees."""
+    from locksmith.core import engine, osutil
+    from locksmith.core.engine import EncryptOptions
+    from locksmith.ui import dialogs
+    from locksmith.ui.pages import decrypt as decrypt_page
+    src = tmp_path / "secret.txt"
+    src.write_text("plaintext", encoding="utf-8")
+    enc = engine.encrypt_paths([src], tmp_path / "enc", EncryptOptions(password="pw", kdf="pbkdf2-sha512",
+                                                                       preset="fast"))
+    monkeypatch.setattr(decrypt_page, "keeps_files_private", lambda folder: False)
+    asked = []
+    monkeypatch.setattr(dialogs, "confirm", lambda title, *a, **k: (asked.append(title), agree)[1])
+    allowed = []
+    real = engine.decrypt_path
+    monkeypatch.setattr(engine, "decrypt_path",
+                        lambda *a, **k: (allowed.append(osutil._shared_volumes.get()), real(*a, **k))[1])
+    d = window.decrypt
+    d.files.add([str(enc)])
+    d.password.setText("pw")
+    d.start()
+    wait(lambda: d.task is None)
+    assert asked == ["This drive can't keep files private"]
+    assert allowed == ([True] if agree else [])
+    assert (tmp_path / "enc" / "secret.txt").exists() == agree
+    assert not osutil._shared_volumes.get()   # only the worker's own context was changed

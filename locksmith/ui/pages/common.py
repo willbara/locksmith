@@ -58,8 +58,8 @@ def saved_signers(store) -> Signers:
     """Every saved key that can verify a signature, with the name to show for it."""
     names = {c.key_raw: c.name for c in store.contacts}
     unchecked = {c.key_raw for c in store.contacts if not c.checked}
-    names.update({i.key_raw: f"{i.name} (you)" for i in store.identities})
-    unchecked -= {i.key_raw for i in store.identities}
+    names.update({i.key_raw: f"{i.name} (you)" for i in store.identities if i.pair_checked})
+    unchecked -= {i.key_raw for i in store.identities if i.pair_checked}
     return Signers({k: v for k, v in names.items() if keys.can_verify(k)}, {k for k in unchecked if keys.can_verify(k)})
 
 
@@ -106,7 +106,7 @@ def signature_badge(sig, names: dict, intent: str | None = None, by_key: bool = 
 def own_encryption_keys(store) -> list[bytes]:
     """The encryption keys of all the user's identities, locked ones too: checked against a
     signed file's recipient list."""
-    return [i.public_raw for i in store.identities]
+    return [i.public_raw for i in store.identities if i.pair_checked]
 
 
 def reveal(path: str | Path):
@@ -177,7 +177,7 @@ class RecipientPicker(QWidget):
         self.rows = []
         # Files are encrypted to public_raw; the fingerprint shown is the full key's.
         entries = [(f"{i.name}  (you)", i.public_raw, fingerprint(i.key_raw),
-                    "post-quantum" if i.is_post_quantum else "classical") for i in self.store.identities] + \
+                    "post-quantum" if i.is_post_quantum else "classical") for i in self.store.identities if i.pair_checked] + \
                   [(c.name, c.public_raw, c.fingerprint, c.kind if c.ssh else
                     "post-quantum" if len(c.public_raw) > 32 else "classical") for c in self.store.contacts]
         if not entries:
@@ -202,12 +202,12 @@ class RecipientPicker(QWidget):
 def confirm_kdf_cost(infos) -> bool:
     """Ask before trying a password on files whose key derivation costs more than any preset
     Locksmith writes (``engine.FileInfo``s). True: go ahead."""
-    costly = [s for info in infos for s in info.password_slots if kdf.beyond_presets(s["kdf"], s["params"])]
+    costly = [s for info in infos if kdf.costly(info.password_slots) for s in info.password_slots]
     if not costly:
         return True
     return dialogs.confirm(
         "Unusually slow password check",
-        "Checking the password takes more memory and time than any Locksmith setting: "
-        + kdf.describe(costly[0]["kdf"], costly[0]["params"])
+        "These password slots together exceed the usual memory or work budget: "
+        + "; ".join(kdf.describe(s["kdf"], s["params"]) for s in costly[:4])
         + ". Each try can use GiBs of memory and run for minutes, and can't be cancelled while it runs. "
         "Only continue if you expect this file to be that strongly protected.", ok="Check the password")

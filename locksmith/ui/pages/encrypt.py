@@ -8,9 +8,9 @@ from PySide6.QtWidgets import QGridLayout, QVBoxLayout, QWidget
 from ...core import age, compress, engine, kdf, parity, sshkeys, tools
 from ...core.ciphers import SUITES
 from ...core.engine import EncryptOptions
-from ...core.osutil import is_link
+from ...core.keys import HYBRID_PUBLIC_LEN
+from ...core.osutil import IS_WINDOWS, is_link, shared_volumes_allowed
 from .. import dialogs
-from ..lock import mark_sensitive
 from ..settings import settings
 from ..widgets import (
     Button,
@@ -21,7 +21,6 @@ from ..widgets import (
     Field,
     FileList,
     KeyfilePicker,
-    LineEdit,
     Page,
     PasswordField,
     ProgressPanel,
@@ -179,22 +178,21 @@ class EncryptPage(Page):
                                "images, plus file times, owner names and when the file was encrypted, without "
                                "touching image quality. Anything stored after the image is removed too, such as "
                                "the video of a motion photo or an HDR layer. "
-                               "Originals are not changed. Other formats are encrypted as they are.",
+                               "Originals are kept. This is not anonymization: visible details can identify you. "
+                               "Unsupported colour profiles are dropped; other file formats are unchanged.",
                                settings["strip_metadata"])
-        self.shred = ToggleRow("Shred originals",
-                               "Overwrite and delete the originals after encrypting. Best effort only: "
-                               "SSDs and copy-on-write filesystems (btrfs) may keep old copies.",
-                               settings["shred_after"])
+        self.verify_output = ToggleRow("Verify saved output", "Read back and authenticate the encrypted copy. "
+                                       "Original files and recovery data are always kept.", settings["verify_output"])
         self.recovery = ToggleRow("Add recovery data",
                                   "Also saves a .lpar file (5% of the size) that can repair the encrypted file if "
                                   "its storage is damaged later. Useful for long-term archives.",
                                   settings["recovery_data"])
-        for t in (self.hide_name, self.bundle, self.armor, self.strip, self.recovery, self.shred):
+        for t in (self.hide_name, self.bundle, self.armor, self.strip, self.recovery, self.verify_output):
             adv.add(t)
         self.bundle.toggled.connect(self._update_state)
         self.keyfile.changed.connect(self._update_state)
         # Cleared on lock, like every other field that can hold something private.
-        self.note = mark_sensitive(LineEdit("Private note, stored encrypted inside the file"))
+        self.note = PasswordField("Private note, stored encrypted inside the file", strength=False, generate=False)
         adv.add(Field("Note", self.note))
         self.add(adv)
 
@@ -332,7 +330,7 @@ class EncryptPage(Page):
             return
         links = [p.name for p in paths if is_link(p)]
         if links:
-            # Checked before anything runs: each item is encrypted (and shredded) in turn.
+            # Checked before anything runs: each item is encrypted in turn.
             dialogs.error(f"{links[0]} is a link. Add the file or folder it points to instead.", "Can't encrypt a link")
             return
         opts = self.options()
@@ -352,29 +350,15 @@ class EncryptPage(Page):
                 "“Hide the number of recipients”, which still hides the number from everyone else. Continue?",
                 ok="Sign and address it", icon="user"):
             return
-        shred = self.shred.isChecked()
-        if shred and opts.keyfile and tools.covered_by(Path(opts.keyfile), paths):
-            dialogs.error("The keyfile is one of the items being shredded, or inside one of them. "
-                          "Shredding would destroy it, and the encrypted files could never be opened. "
-                          "Move the keyfile somewhere else or turn off shredding.", "Keyfile would be shredded")
+        verify = self.verify_output.isChecked()
+        if opts.keyfile and not opts.password and not dialogs.confirm(
+                "Keyfile without a password", "Use a randomly generated keyfile. File length does not prove "
+                "randomness, and each guess does not require a new password derivation.", ok="Continue"):
             return
-        if shred and tools.covered_by(self.store.path, paths):
-            dialogs.error("Locksmith’s own keys are inside one of the items being shredded. Shredding "
-                          "would destroy your private keys, and files encrypted to you could never be "
-                          "opened again. Leave that folder out or turn off shredding.", "Keys would be shredded")
-            return
-        own = {i.public_raw for i in self.store.identities}
-        if shred and not (opts.password or opts.keyfile) and not own.intersection(opts.recipients):
-            if not dialogs.confirm(
-                    "You won’t be able to open these",
-                    "Only the selected contacts can decrypt the result, not you. Combined with shredding, "
-                    "you will permanently lose access to the originals. Continue?",
-                    ok="Continue anyway"):
-                return
-        if shred and settings["confirm_shred"] and not dialogs.confirm(
-                "Shred originals?",
-                "After encrypting, the original files will be overwritten and deleted, with any recovery data "
-                "(.lpar) next to them. This cannot be undone.", ok="Encrypt and shred"):
+        if any(len(r) == HYBRID_PUBLIC_LEN for r in opts.recipients) and (opts.password or opts.keyfile or
+                any(len(r) != HYBRID_PUBLIC_LEN for r in opts.recipients)) and not dialogs.confirm(
+                "Alternative ways to open this file", "A password, keyfile or classical recipient slot can open "
+                "the same contents without breaking the post-quantum recipient key.", ok="Continue"):
             return
         signer = unlock_signer(self.store, self.sign_as.value())
         if signer is None:
@@ -398,37 +382,32 @@ class EncryptPage(Page):
         finished = self._finished = []
 
         def work(report, cancel):
+            with shared_volumes_allowed():   # only ciphertext and its recovery data are written
+                return encrypt_all(report, cancel)
+
+        def encrypt_all(report, cancel):
             if not is_age:
                 ident, passphrase = signer
                 # Unlocking may run Argon2id, so it happens here, off the UI thread.
                 opts.signer = ident.private_raw(passphrase) if ident else None
-            stats, kept = {}, []
+            stats = {}
             n = len(groups)
             for i, group in enumerate(groups):
                 def sub(frac, stage, i=i):
                     report(None if frac is None else (i + frac) / n,
                            stage + (f"  ·  {i + 1} of {n}" if n > 1 else ""))
-                trailing = stats.get("trailing", 0)
-                # Shredding requires proof the encrypted copy on disk is intact (verify).
                 if is_age:
                     out = age.encrypt_paths(group, out_dir, age_recipients, opts.password, opts.armor,
-                                            progress=sub, cancel=cancel, verify=shred, work_factor=work_factor,
-                                            strip=opts.strip_metadata, hide_name=opts.hide_name, stats=stats)
+                                            progress=sub, cancel=cancel, verify=verify, work_factor=work_factor,
+                                            strip=opts.strip_metadata, hide_name=opts.hide_name, stats=stats,
+                                            require_directory_sync=verify and not IS_WINDOWS)
                 else:
-                    out = engine.encrypt_paths(group, out_dir, opts, progress=sub, cancel=cancel, verify=shred,
-                                               stats=stats)
+                    out = engine.encrypt_paths(group, out_dir, opts, progress=sub, cancel=cancel, verify=verify,
+                                               stats=stats, require_directory_sync=verify and not IS_WINDOWS)
                 if recovery:
                     parity.create(out, "5", progress=sub, cancel=cancel)
                 finished.append((group, out))   # kept if a later item fails: see _take_finished
-                if shred and stats.get("trailing", 0) > trailing:
-                    # Metadata removal cut data stored after an image (a motion photo's video, an HDR
-                    # layer): the encrypted copy isn't all the original holds, so the original stays.
-                    kept += group
-                elif shred:
-                    for p in group:
-                        report(None, f"Shredding {p.name}")
-                        tools.shred(p, cancel=cancel, recovery_data=True)
-            return [out for _, out in finished], stats, kept
+            return [out for _, out in finished], stats
 
         self._clear_results()
         self.progress.start()
@@ -465,7 +444,7 @@ class EncryptPage(Page):
 
     def _take_finished(self) -> str:
         """After a failure or a cancel: show what was encrypted before it and take those items out of the
-        list (with shredding, their originals are already gone), so trying again starts with the rest.
+        list so trying again starts with the rest.
         Returns a sentence about them for the message, or ""."""
         finished, self._finished = self._finished, []
         for group, out in finished:
@@ -476,7 +455,7 @@ class EncryptPage(Page):
         return f" {n} encrypted file{'s' if n != 1 else ''} finished before this: see below." if n else ""
 
     def _done(self, result):
-        outputs, stats, kept = result
+        outputs, stats = result
         self._finish()
         self._finished = []
         self.files.clear()
@@ -495,14 +474,6 @@ class EncryptPage(Page):
             toast(msg, "shield", 7000 if extra else 5000)
         for out in outputs:
             self._add_result(out)
-        if kept:
-            dialogs.info(
-                "Some originals were not shredded",
-                "Metadata removal also took out data stored after the picture in some images, such as the video "
-                "of a motion photo or an HDR layer. The encrypted copy doesn't hold that data, so these originals "
-                "were kept: " + ", ".join(tools.display_text(p.name, 80) for p in kept[:5])
-                + ("…" if len(kept) > 5 else "") + ". To keep everything, encrypt them again with “Remove photo "
-                "metadata” off. To accept the loss, shred them in Tools.", icon="alert")
 
     def _failed(self, msg, _kind=""):
         self._finish()

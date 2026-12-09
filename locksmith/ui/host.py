@@ -47,7 +47,13 @@ def reveal(path: Path):
     """Show a file selected in the system file manager."""
     path = Path(path).resolve()
     if IS_WINDOWS:
-        subprocess.Popen(f'explorer /select,"{path}"')
+        import ctypes
+        folder = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetSystemWindowsDirectoryW(folder, len(folder))
+        if not 0 < n < len(folder):
+            raise OSError("Cannot locate the Windows directory.")
+        explorer = Path(folder.value) / "explorer.exe"
+        subprocess.Popen(f'"{explorer}" /select,"{path}"', executable=str(explorer))
         return
     ok = launch(["dbus-send", "--session", "--dest=org.freedesktop.FileManager1", "--type=method_call",
                  "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems",

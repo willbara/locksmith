@@ -71,11 +71,11 @@ class MainWindow(QMainWindow):
         self.locker = Locker(self, root, settings["auto_lock"])
         self.settings_page.lock_changed = self.locker.set_minutes
         self.setAcceptDrops(True)
-        QTimer.singleShot(0, lambda: self.sidebar.select(0, animate=False))
+        QTimer.singleShot(0, self, lambda: self.sidebar.select(0, animate=False))
         if open_paths:
-            QTimer.singleShot(50, lambda: self.open_paths(open_paths, encrypt))
+            QTimer.singleShot(50, self, lambda: self.open_paths(open_paths, encrypt))
         if self.store.problem:
-            QTimer.singleShot(400, lambda: dialogs.error(self.store.problem, "Problem loading your keys"))
+            QTimer.singleShot(400, self, lambda: dialogs.error(self.store.problem, "Problem loading your keys"))
 
     def _navigate(self, i):
         self.stack.switch_to(i)
@@ -100,9 +100,9 @@ class MainWindow(QMainWindow):
                         ("padding", e.padding), ("threads", e.threads)):
             dd.set_value(settings[key])
         for key, t in (("hide_name", e.hide_name), ("hide_recipients", e.hide_recipients), ("bundle", e.bundle),
-                       ("armor", e.armor), ("strip_metadata", e.strip), ("recovery_data", e.recovery)):
+                       ("armor", e.armor), ("strip_metadata", e.strip), ("recovery_data", e.recovery),
+                       ("verify_output", e.verify_output)):
             t.setChecked(settings[key])
-        self.decrypt.delete_after.setChecked(settings["delete_after_decrypt"])
 
     def open_paths(self, paths: list[str], encrypt: bool = False):
         """Route dropped or command-line paths to Encrypt or Decrypt (all to Encrypt with ``encrypt``)."""
@@ -132,7 +132,7 @@ class MainWindow(QMainWindow):
         # Qt ends the whole process, at once, when a thread is still running as the window goes away.
         # So ask before stopping a job the user started, then let every thread end first: a cancelled
         # job removes its unfinished output on the way out.
-        running = [t for t in (self._cleanup, *self.findChildren(Task)) if t.isRunning()]
+        running = [t for t in list(Task._live) if t.isRunning()]
         if any(t is not self._cleanup for t in running) and not dialogs.confirm(
                 "Stop the running job?",
                 "A job is still running. If you quit now, it stops and its unfinished output is removed. "
@@ -142,7 +142,9 @@ class MainWindow(QMainWindow):
         for t in running:
             t.cancel()
         for t in running:
-            t.wait(10_000)
+            if not t.wait(10_000):
+                e.ignore()  # e.g. a KDF that cannot stop mid-derivation
+                return
         clear_clipboard_secret()
         super().closeEvent(e)
 

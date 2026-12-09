@@ -13,7 +13,6 @@ from ...core.errors import CancelledError, LocksmithError
 from ...core.keys import write_secret_file
 from ...core.osutil import is_link
 from .. import dialogs
-from ..lock import mark_sensitive
 from ..widgets import (
     Button,
     Collapsible,
@@ -28,7 +27,6 @@ from ..widgets import (
     Segmented,
     StrengthMeter,
     ToggleRow,
-    copy_secret,
     divider,
     hrow,
     human_size,
@@ -65,6 +63,7 @@ class ToolsPage(Page):
 
     def reload(self):
         """Called when identities or contacts change."""
+        self._ls_reset()  # the meaning of a checked signer may have changed
         signers = {i: ident.name for i, ident in enumerate(self.store.identities) if ident.can_sign}
         self.sg_ident.set_items(signers)
         self.sg_ident.setVisible(bool(signers))
@@ -76,12 +75,9 @@ class ToolsPage(Page):
     def _gen_card(self):
         c = Collapsible("Password generator", "Random passwords and pronounceable passphrases",
                         icon="refresh", expanded=True)
-        self.gen_out = mark_sensitive(LineEdit(mono=True))
-        self.gen_out.setReadOnly(True)
-        self.gen_out.setFixedHeight(48)
-        self.gen_out.setStyleSheet("font-size: 15px;")
-        self.gen_out.add_action("refresh", "Regenerate", self._generate)
-        self.gen_out.add_action("copy", "Copy", self._copy_generated)
+        self.gen_out = PasswordField("Generated password", strength=False, generate=False)
+        self.gen_out.edit.setReadOnly(True)
+        self.gen_out.edit.add_action("refresh", "Regenerate", self._generate)
         c.add(self.gen_out)
         self.gen_meter = StrengthMeter()
         c.add(self.gen_meter)
@@ -136,13 +132,10 @@ class ToolsPage(Page):
             self.gen_len_label.setText(f"{n} words")
             bits = tools.passphrase_entropy(n)
         self.gen_out.setText(pw)
+        self.gen_out.set_visible_text(True)
         level, lab = tools.strength_label(bits)
         self.gen_meter.set_level(level + 1)
         self.gen_info.setText(f"{lab} · {bits:.0f} bits of entropy · offline crack: {tools.crack_time(bits)}")
-
-    def _copy_generated(self):
-        copy_secret(self.gen_out.text())
-        toast("Password copied. The clipboard clears in 30 seconds.", "copy")
 
     # ── tester ──
 
@@ -206,6 +199,7 @@ class ToolsPage(Page):
     def _pick_hash_file(self):
         path, _ = QFileDialog.getOpenFileName(self, "Choose file")
         if path:
+            self._invalidate(self.hash_go)   # a hash still running belongs to the previous file
             self.hash_file = Path(path)
             self.hash_name.setText(self.hash_file.name)
             self.hash_go.setEnabled(True)
@@ -221,7 +215,7 @@ class ToolsPage(Page):
             self._compare()
 
         self._hashing_task(self.hash_go, self.hash_progress, lambda p, c: tools.hash_file(f, alg, p, c), done,
-                           lambda m, k: dialogs.error(m))
+                           lambda m, k: dialogs.error(m), files=(f,))
 
     def _compare(self):
         a = self.hash_out.text().strip().lower()
@@ -237,18 +231,41 @@ class ToolsPage(Page):
         else:
             self.hash_match.setText("✕  Checksums do not match")
 
-    def _hashing_task(self, button, progress, work, done, failed):
+    def _hashing_task(self, button, progress, work, done, failed, files=()):
         """Run ``work(progress, cancel)``, which hashes a file, showing a card's progress bar and keeping
         its button off until it ends. Then ``done(result)`` or ``failed(message, kind)`` is called."""
         progress.start()
         button.setEnabled(False)
+        revision = button.property("selectionRevision")
+
+        def versions():
+            return tuple(parity._version(f) for f in files)
+
+        def job(report, cancel):
+            before = versions()
+            result = work(lambda x: report(x, "Hashing"), cancel)
+            if versions() != before:
+                raise LocksmithError('An input changed during verification. Check it again.')
+            return result, before
 
         def end(then, *args):
             progress.finish()
             button.setEnabled(True)
-            then(*args)
+            if revision == button.property("selectionRevision"):
+                then(*args)
 
-        run_task(lambda r, c: work(lambda x: r(x, "Hashing"), c), lambda res: end(done, res),
+        def completed(pair):
+            result, before = pair
+            try:
+                matches = versions() == before
+            except OSError:
+                matches = False
+            if matches:
+                end(done, result)
+            else:
+                end(failed, 'An input changed during verification. Check it again.', 'LocksmithError')
+
+        run_task(job, completed,
                  lambda m, k: end(failed, m, k), progress.update_progress, parent=self)
 
     def _run_extra(self, work, done):
@@ -408,6 +425,7 @@ class ToolsPage(Page):
         c.add(self.ls_key)
         self.ls_go = Button("Verify", "check", "primary")
         self.ls_go.clicked.connect(self._ls_verify)
+        self.ls_key.textChanged.connect(self._ls_reset)
         c.add(hrow(self.ls_go, None))
         self.ls_progress = ProgressPanel()
         self.ls_progress.cancel_btn.setVisible(False)
@@ -423,8 +441,13 @@ class ToolsPage(Page):
         self.add(c)
 
     def _ls_reset(self):
+        self._invalidate(self.ls_go)
         for w in (self.ls_result, self.ls_detail, self.ls_comment):
             w.setText("")
+
+    @staticmethod
+    def _invalidate(button):
+        button.setProperty("selectionRevision", (button.property("selectionRevision") or 0) + 1)
 
     def _ls_pick_file(self):
         path, _ = QFileDialog.getOpenFileName(self, "Choose the signed file")
@@ -484,7 +507,7 @@ class ToolsPage(Page):
 
         self._hashing_task(self.ls_go, self.ls_progress,
                            lambda p, c: signing.verify_file(f, signing.read_small(sig), list(candidates), p, c),
-                           done, failed)
+                           done, failed, files=(f, sig))
 
     # ── minisign ──
 
@@ -505,6 +528,7 @@ class ToolsPage(Page):
         c.add(self.ms_key)
         self.ms_go = Button("Verify", "check", "primary")
         self.ms_go.clicked.connect(self._ms_verify)
+        self.ms_key.textChanged.connect(self._ms_reset)
         c.add(hrow(self.ms_go, None))
         self.ms_progress = ProgressPanel()
         self.ms_progress.cancel_btn.setVisible(False)
@@ -519,6 +543,7 @@ class ToolsPage(Page):
         self.add(c)
 
     def _ms_reset(self):
+        self._invalidate(self.ms_go)
         self.ms_result.setText("")
         self.ms_comment.setText("")
 
@@ -571,7 +596,8 @@ class ToolsPage(Page):
             self.ms_comment.setText(m)
 
         self._hashing_task(self.ms_go, self.ms_progress,
-                           lambda p, c: minisign.verify_file(f, minisign.read_small(sig), key, p, c), done, failed)
+                           lambda p, c: minisign.verify_file(f, minisign.read_small(sig), key, p, c), done, failed,
+                           files=(f, sig))
 
     # ── SSH signatures ──
 
@@ -596,6 +622,8 @@ class ToolsPage(Page):
                     "What the signature is for: “file” for ssh-keygen -Y sign -n file, “git” for Git commits."))
         self.ss_go = Button("Verify", "check", "primary")
         self.ss_go.clicked.connect(self._ss_verify)
+        self.ss_key.textChanged.connect(self._ss_reset)
+        self.ss_namespace.textChanged.connect(self._ss_reset)
         c.add(hrow(self.ss_go, None))
         self.ss_progress = ProgressPanel()
         self.ss_progress.cancel_btn.setVisible(False)
@@ -610,6 +638,7 @@ class ToolsPage(Page):
         self.add(c)
 
     def _ss_reset(self):
+        self._invalidate(self.ss_go)
         self.ss_result.setText("")
         self.ss_detail.setText("")
 
@@ -664,7 +693,7 @@ class ToolsPage(Page):
 
         self._hashing_task(self.ss_go, self.ss_progress,
                            lambda p, c: sshsig.verify_file(f, sshsig.read_small(sig), key, namespace, p, c),
-                           done, failed)
+                           done, failed, files=(f, sig))
 
     # ── OpenPGP signatures ──
 
@@ -701,6 +730,7 @@ class ToolsPage(Page):
         self.add(c)
 
     def _pg_reset(self):
+        self._invalidate(self.pg_go)
         self.pg_result.setText("")
         self.pg_detail.setText("")
 
@@ -761,7 +791,7 @@ class ToolsPage(Page):
         self._hashing_task(self.pg_go, self.pg_progress,
                            lambda p, c: openpgp.verify_file(f, openpgp.read_signature_file(sig),
                                                             openpgp.read_key_file(key), progress=p, cancel=c),
-                           done, failed)
+                           done, failed, files=(f, sig, key))
 
     # ── recovery data ──
 
@@ -820,22 +850,22 @@ class ToolsPage(Page):
         level = self.rc_level.value()
         side = Path(path + parity.EXTENSION)
 
-        def create():
-            self._rc_run(lambda r, c: parity.create(Path(path), level, progress=r, cancel=c),
+        def create(previous=None):
+            self._rc_run(lambda r, c: parity.create(Path(path), level, progress=r, cancel=c, previous=previous),
                          lambda out: (self.rc_result.setText(f"✓  Saved {out.name}"),
                                       self.rc_detail.setText(f"{human_size(out.stat().st_size)} of recovery data.")))
 
         def check(r, c):
             try:
-                return parity.check(Path(path), side, progress=r, cancel=c).intact
+                return parity.check(Path(path), side, progress=r, cancel=c)
             except CancelledError:
                 raise
             except LocksmithError:
-                return True   # recovery data that can't be read can't repair anything: replace it
+                return False  # unrecognized neighbor could be another file (e.g. a keyfile)
 
-        def checked(intact):
-            if intact:
-                create()
+        def checked(report):
+            if report and report.intact:
+                create(report.versions[1])
                 return
             # New recovery data is made from the file as it is now. If the file is damaged, replacing the
             # old data would throw away the only thing that can still bring the original back.
@@ -864,7 +894,7 @@ class ToolsPage(Page):
             side = Path(chosen)
 
         def repaired(rep):
-            self.rc_result.setText(f"✓  Repaired {Path(path).name}")
+            self.rc_result.setText(f"✓  Saved {rep.repaired.name}")
             self.rc_detail.setText(f"{len(rep.damaged)} damaged block{'s' if len(rep.damaged) != 1 else ''} "
                                    f"rebuilt. The damaged copy was kept as {rep.kept.name}. SHA-256 {rep.sha256}.")
 
@@ -884,12 +914,14 @@ class ToolsPage(Page):
                     "Repair this file?",
                     f"{len(rep.damaged)} block{'s' if len(rep.damaged) != 1 else ''} "
                     f"({rep.rebuilt_fraction:.1%} of {Path(path).name}) don't match the recovery data and would be "
-                    f"rebuilt from it. The repaired file's SHA-256 would be {rep.sha256}. The recovery data decides "
+                    f"rebuilt from it. Source: {rep.old_size:,} bytes; repaired: {rep.new_size:,} bytes "
+                    f"({max(0, rep.old_size - rep.new_size):,} trailing bytes omitted). "
+                    f"The repaired copy's SHA-256 would be {rep.sha256}. The recovery data decides "
                     "what those blocks become, so only repair with recovery data you made or got from a source you "
                     "trust. The damaged copy is kept.", ok="Repair", icon="shield"):
                 self.rc_detail.setText("Not repaired.")
                 return
-            self._rc_run(lambda r, c: parity.repair(Path(path), side, progress=r, cancel=c), repaired)
+            self._rc_run(lambda r, c: parity.repair(Path(path), side, progress=r, cancel=c, expected=rep), repaired)
         self._rc_run(lambda r, c: parity.check(Path(path), side, progress=r, cancel=c), checked)
 
     # ── keyfile ──
@@ -955,7 +987,8 @@ class ToolsPage(Page):
             return
         if not dialogs.confirm("Shred permanently?",
                                f"{len(paths)} item{'s' if len(paths) != 1 else ''} will be overwritten and "
-                               "deleted, with any recovery data (.lpar) next to them. This cannot be undone.",
+                               "deleted. Select any recovery files (.lpar) separately; they can contain recoverable data. "
+                               "This cannot be undone.",
                                ok="Shred"):
             return
         passes = self.passes.value()
@@ -963,7 +996,7 @@ class ToolsPage(Page):
         def work(report, cancel):
             for i, p in enumerate(paths):
                 report(i / len(paths), f"Shredding {Path(p).name}")
-                tools.shred(Path(p), passes, cancel, recovery_data=True)
+                tools.shred(Path(p), passes, cancel)
             return len(paths)
 
         self.shred_progress.start()

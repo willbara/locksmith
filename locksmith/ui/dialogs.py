@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from . import lock
 from .theme import font, pixmap, theme
-from .widgets import Button, IconButton, Label, LineEdit, PasswordField, copy_secret, label, toast
+from .widgets import Button, IconButton, Label, LineEdit, PasswordField, SensitiveTextEdit, copy_secret, label, toast
 
 _host: QWidget | None = None
 
@@ -248,7 +248,7 @@ def text_view(title, text, caption="", mono=True, copy=True, width=620, secret=F
         lock.withhold(title)   # a task finished after the lock: never show its secret over the lock screen
         return
     s = Sheet(title, caption, width=width)
-    box = QPlainTextEdit(text)
+    box = SensitiveTextEdit(text) if secret else QPlainTextEdit(text)
     box.setReadOnly(True)
     if mono:
         box.setProperty("mono", "true")
@@ -265,9 +265,9 @@ def text_view(title, text, caption="", mono=True, copy=True, width=620, secret=F
     s.exec()
 
 
-def text_input(title, caption="", placeholder="", ok="OK", width=620) -> str | None:
+def text_input(title, caption="", placeholder="", ok="OK", width=620, secret=False) -> str | None:
     s = Sheet(title, caption, width=width)
-    box = QPlainTextEdit()
+    box = SensitiveTextEdit() if secret else QPlainTextEdit()
     box.setPlaceholderText(placeholder)
     box.setProperty("mono", "true")
     box.setMinimumHeight(220)

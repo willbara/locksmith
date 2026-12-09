@@ -5,10 +5,11 @@ from pathlib import Path
 from PySide6.QtCore import QMimeData, QUrl
 from PySide6.QtWidgets import QApplication, QFileDialog, QGridLayout, QPlainTextEdit, QVBoxLayout
 
-from ...core import age, engine, tools
+from ...core import age, engine, kdf, sharecopy, tools
 from ...core.engine import DecryptKeys, EncryptOptions
 from ...core.errors import LocksmithError
 from ...core.keys import fingerprint, is_identity_secret
+from ...core.osutil import shared_volumes_allowed
 from .. import dialogs, host
 from ..lock import mark_sensitive
 from ..settings import settings
@@ -21,6 +22,7 @@ from ..widgets import (
     Page,
     PasswordField,
     Segmented,
+    SensitiveTextEdit,
     divider,
     fade_in,
     hrow,
@@ -64,8 +66,9 @@ class SharePage(Page):
     # ── encrypted file ──
 
     def _build_file_card(self):
-        card = Card("Send an encrypted file",
-                    "Encrypted files are safe to send over any channel. Share the password separately.")
+        self._handoffs = []
+        card = Card("Send an encrypted file", "Sends a checked copy: a file encrypted in this session must match "
+                    "what Encrypt wrote, and any other must be an encrypted file from its first byte to its last.")
         self.file_name = label("No file selected", "mono", wrap=False)
         self.file_meta = label("", "caption", wrap=False)
         choose = Button("Choose…", "file")
@@ -104,32 +107,46 @@ class SharePage(Page):
 
     def _update_file(self):
         ok = self.file is not None and self.file.exists()
-        # Only encrypted files are sent from here: an ordinary file picked by mistake would go out as
-        # plaintext, with a message saying it is encrypted (audit B6).
-        encrypted = ok and tools.is_encrypted_file(self.file)
+        # The header only decides whether to offer sending (audit B6). What is sent is checked in full, on
+        # the private copy that is handed off (sharecopy.snapshot).
+        recorded = ok and sharecopy.known(self.file)
+        encrypted = recorded or (ok and tools.is_encrypted_file(self.file))
         if ok:
             self.file_name.setText(self.file.name)
-            self.file_meta.setText(f"{human_size(self.file.stat().st_size)}  ·  {self.file.parent}" if encrypted else
+            where = f"{human_size(self.file.stat().st_size)}  ·  {self.file.parent}"
+            self.file_meta.setText(where if recorded else f"{where}  ·  checked in full when sent" if encrypted else
                                    "Not encrypted, so it can't be sent from here. Encrypt it first.")
         else:
             self.file_name.setText("No file selected")
-            self.file_meta.setText("Encrypt something first, or choose a .locksmith file.")
+            self.file_meta.setText("Encrypt a file first, then share its saved output.")
         self.file_actions[0].setEnabled(ok)   # Show in folder
         for b in (*self.file_actions[1:], self.split_btn):
             b.setEnabled(encrypted)
 
-    def _sendable(self) -> bool:
-        """Checked again when an action runs: the file may have changed since it was chosen."""
-        if self.file is not None and tools.is_encrypted_file(self.file):
-            return True
-        dialogs.error("This file isn't a Locksmith or age file, so sending it would send its contents unencrypted. "
-                      "Encrypt it first.", "Not encrypted")
-        self._update_file()
-        return False
+    def _with_copy(self, use, retain=False):
+        selected = self.file
+        if not selected or not (sharecopy.known(selected) or tools.is_encrypted_file(selected)):
+            dialogs.error("This file isn't a Locksmith or age file, so sending it would send its contents "
+                          "unencrypted. Encrypt it first. Nothing was shared.", "Not encrypted")
+            self._update_file()
+            return
+
+        def ready(result):
+            folder, copy = result
+            try:
+                if self.file != selected:
+                    return
+                if retain:  # external apps may open the URI asynchronously
+                    self._handoffs.append(folder)
+                use(copy)
+            finally:
+                if folder not in self._handoffs:
+                    folder.cleanup()
+        run_task(lambda r, c: sharecopy.snapshot(selected, c), ready, lambda m, k: dialogs.error(m), parent=self)
 
     def _choose_file(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Choose encrypted file", "",
-                                              "Locksmith files (*.locked *.txt);;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a saved encryption output", "",
+                                              "Encrypted files (*.locked *.locked.txt *.age);;All files (*)")
         if path:
             self.set_file(path)
 
@@ -137,9 +154,10 @@ class SharePage(Page):
         reveal(self.file)
 
     def _copy_file(self):
-        if not self._sendable():
-            return
-        uri = QUrl.fromLocalFile(str(self.file.resolve()))
+        self._with_copy(self._copy_uri, retain=True)
+
+    def _copy_uri(self, path):
+        uri = QUrl.fromLocalFile(str(path))
         mime = QMimeData()
         mime.setUrls([uri])
         mime.setData("x-special/gnome-copied-files", f"copy\n{uri.toString()}".encode())
@@ -147,12 +165,13 @@ class SharePage(Page):
         toast("File copied. Paste it into any app or folder.", "copy")
 
     def _email(self):
-        if not self._sendable():
-            return
+        self._with_copy(self._email_copy, retain=True)
+
+    def _email_copy(self, path):
         try:
             attached = host.compose_email(
-                f"Encrypted file: {self.file.name}",
-                "This file is encrypted with Locksmith. I will send you the password separately.", self.file)
+                f"Encrypted file: {path.name}",
+                "Attached is a copy of the encrypted output.", path)
         except OSError:
             dialogs.error("No email program could be opened.")
             return
@@ -160,14 +179,15 @@ class SharePage(Page):
             toast("Email started. Drag the highlighted file into it to attach it.", "mail", 5000)
 
     def _copy_armor(self):
-        if not self._sendable():
-            return
-        size = self.file.stat().st_size
+        self._with_copy(self._armor_copy)
+
+    def _armor_copy(self, path):
+        size = path.stat().st_size
         if size > ARMOR_LIMIT:
             dialogs.error(f"Files over {human_size(ARMOR_LIMIT)} are too large to paste as text. "
                           "Send the file itself, or split it into parts.")
             return
-        data = self.file.read_bytes()
+        data = path.read_bytes()
         kind = tools.encrypted_kind(data[:64])
         if kind == 1 or age.is_armored(data[:64]):   # already text
             try:
@@ -181,14 +201,18 @@ class SharePage(Page):
         toast(f"Copied {human_size(len(text))} of text. The recipient pastes it into Decrypt.", "message")
 
     def _split(self):
-        if not self._sendable():
-            return
         size = self.part_size.value()
-        if self.file.stat().st_size <= size:
+        f = self.file
+        if not f or not (sharecopy.known(f) or tools.is_encrypted_file(f)):
+            return
+        if f.stat().st_size <= size:
             toast("The file already fits in one part", "check")
             return
-        f = self.file
-        run_task(lambda r, c: tools.split_file(f, size),
+        def split(r, c):
+            folder, path = sharecopy.snapshot(f, c)
+            with folder, shared_volumes_allowed():   # parts of an encrypted file
+                return tools.split_file(path, size, out_dir=f.parent)
+        run_task(split,
                  lambda parts: (toast(f"Split into {len(parts)} parts", "scissors"), reveal(parts[0])),
                  lambda m, k: dialogs.error(m), parent=self)
 
@@ -196,7 +220,10 @@ class SharePage(Page):
         paths, _ = QFileDialog.getOpenFileNames(self, "Choose all parts", "", "Parts (*.part*)")
         if not paths:
             return
-        run_task(lambda r, c: tools.join_parts([Path(p) for p in paths]),
+        def join(r, c):
+            with shared_volumes_allowed():   # beside its parts: nothing goes anywhere they are not already
+                return tools.join_parts([Path(p) for p in paths])
+        run_task(join,
                  lambda out: (toast(f"Joined into {out.name}", "link"), self.set_file(str(out))),
                  lambda m, k: dialogs.error(m), parent=self)
 
@@ -205,7 +232,7 @@ class SharePage(Page):
     def _build_message_card(self):
         card = Card("Secure message",
                     "Encrypt a short message into text you can paste anywhere: chat, email, notes.")
-        self.msg = mark_sensitive(QPlainTextEdit())
+        self.msg = mark_sensitive(SensitiveTextEdit())
         self.msg.setPlaceholderText("Write a message…")
         self.msg.setFixedHeight(110)
         card.add(self.msg)
@@ -306,7 +333,7 @@ class SharePage(Page):
                 return
         names = saved_signers(self.store)
         keys = DecryptKeys(password=password, identities=identities, verifiers=list(names),
-                           own_keys=own_encryption_keys(self.store))
+                           own_keys=own_encryption_keys(self.store), approved_kdf=kdf.profile(info.password_slots))
 
         def done(res):
             if res.meta.get("kind") == "text":
@@ -373,7 +400,7 @@ class SharePage(Page):
                           "Give each person one share. Keep them separate.", secret=True)
 
     def _combine(self):
-        text = dialogs.text_input("Combine shares", "Paste the shares, one per line.", ok="Combine")
+        text = dialogs.text_input("Combine shares", "Paste the shares, one per line.", ok="Combine", secret=True)
         if not text:
             return
         try:
@@ -419,14 +446,15 @@ class SharePage(Page):
         self.add(card)
 
     def reload(self):
-        self.pub_ident.set_items({i: ident.name for i, ident in enumerate(self.store.identities)})
-        has = bool(self.store.identities)
+        verified = {i: ident.name for i, ident in enumerate(self.store.identities) if ident.pair_checked}
+        self.pub_ident.set_items(verified)
+        has = bool(verified)
         for w in (self.pub_ident, self.pub_text, self.pub_fp, self.pub_note, self.pub_copy, self.pub_show,
                   self.pub_qr):
             w.setVisible(has)
         self.pub_link.setVisible(not has)
         self._show_pub()
-        rc = {i.public_raw: f"{i.name} (you)" for i in self.store.identities}
+        rc = {i.public_raw: f"{i.name} (you)" for i in self.store.identities if i.pair_checked}
         rc.update({c.public_raw: c.name for c in self.store.contacts})
         self.msg_rcpt.set_items(rc)
         signers = signer_choices(self.store)

@@ -249,6 +249,8 @@ def main() -> int:
     handover.received.connect(opened)
     # Listen before the window is built. Building it takes a moment, and copies started together (several
     # files opened at once) would otherwise all find nobody listening and all stay open.
+    # Without coordination this copy still runs: the key store's own lock and revision check make a
+    # second copy's save fail rather than overwrite keys another copy saved.
     if where and listen(where, handover.received.emit) is False:
         # Another copy got there first and is still starting: it takes the paths as soon as it answers.
         deadline = time.monotonic() + 3

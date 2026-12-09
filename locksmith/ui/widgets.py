@@ -10,6 +10,7 @@ from pathlib import Path
 from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
+    QMimeData,
     QParallelAnimationGroup,
     QPoint,
     QPointF,
@@ -21,7 +22,7 @@ from PySide6.QtCore import (
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
     QComboBox,
@@ -31,6 +32,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
+    QPlainTextEdit,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
@@ -936,6 +939,7 @@ class FileList(QWidget):
 
 
 _clipboard_secret: str | None = None
+_clipboard_epoch = 0
 
 
 def clear_clipboard_secret():
@@ -950,8 +954,7 @@ def clear_clipboard_secret():
 def copy_secret(text: str, seconds: int = 30):
     """Copy a secret: ask clipboard managers not to record it, and clear it after
     a delay unless something else has been copied since."""
-    global _clipboard_secret
-    from PySide6.QtCore import QMimeData
+    global _clipboard_secret, _clipboard_epoch
     from PySide6.QtWidgets import QApplication
     mime = QMimeData()
     mime.setText(text)
@@ -966,16 +969,43 @@ def copy_secret(text: str, seconds: int = 30):
     QApplication.clipboard().setMimeData(mime)
     _clipboard_secret = text
 
-    def clear():
-        global _clipboard_secret
-        cb = QApplication.clipboard()
-        ours = _clipboard_secret is not None and tools.same_secret(_clipboard_secret, text)
-        if ours and tools.same_secret(cb.text(), text):
-            cb.clear()
-        if ours:
-            _clipboard_secret = None
+    _clipboard_epoch += 1
+    epoch = _clipboard_epoch  # timer does not retain the secret after lock/another copy
+    QTimer.singleShot(seconds * 1000, lambda: clear_clipboard_secret() if epoch == _clipboard_epoch else None)
 
-    QTimer.singleShot(seconds * 1000, clear)
+
+class SensitiveTextEdit(QPlainTextEdit):
+    """Only explicit Copy/Cut exports text. No secret MIME payload for drag or primary selection."""
+    def createMimeDataFromSelection(self):
+        return QMimeData()
+
+    def copy(self):
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            copy_secret(cursor.selection().toPlainText())
+
+    def cut(self):
+        if not self.isReadOnly():
+            self.copy()
+            self.textCursor().removeSelectedText()
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.StandardKey.Copy):
+            self.copy()
+        elif event.matches(QKeySequence.StandardKey.Cut):
+            self.cut()
+        else:
+            super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        if not self.isReadOnly():
+            menu.addAction('Cut', self.cut)
+            menu.addAction('Paste', self.paste)
+        menu.addAction('Copy', self.copy)
+        menu.addAction('Select all', self.selectAll)
+        menu.exec(event.globalPos())
+        menu.deleteLater()
 
 
 def shake(w: QWidget):
@@ -1091,6 +1121,13 @@ class PasswordField(QWidget):
             self.edit.add_action("refresh", "Generate a strong password", self.generate)
         self.edit.add_action("copy", "Copy", self._copy)
         lay.addWidget(self.edit)
+        # Never change the editable control to Normal: selection would be exported
+        # by Qt on X11 and native Copy/Cut would bypass copy_secret.
+        self.revealed = Label("")
+        self.revealed.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        self.revealed.setWordWrap(True)
+        self.revealed.hide()
+        lay.addWidget(self.revealed)
         self.meter = None
         if strength:
             self.meter = StrengthMeter()
@@ -1110,11 +1147,12 @@ class PasswordField(QWidget):
         self.edit.clear()
 
     def set_visible_text(self, on: bool):
-        self.edit.setEchoMode(QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password)
+        self.revealed.setText(self.text() if on else "")
+        self.revealed.setVisible(on)
         self.eye.set_icon_name("eye-off" if on else "eye")
 
     def _toggle_echo(self):
-        self.set_visible_text(self.edit.echoMode() == QLineEdit.EchoMode.Password)
+        self.set_visible_text(self.revealed.isHidden())
 
     def generate(self):
         self.setText(tools.generate_password(24))
@@ -1126,6 +1164,8 @@ class PasswordField(QWidget):
             toast("Copied. The clipboard clears in 30 seconds.", "copy")
 
     def _changed(self, text):
+        if not self.revealed.isHidden():
+            self.revealed.setText(text)
         if self.meter:
             bits = tools.estimate_entropy(text)
             level, label = tools.strength_label(bits)

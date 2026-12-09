@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QApplication, QFileDialog, QPlainTextEdit, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QFileDialog, QVBoxLayout
 
 from ...core import age, keys, qrdecode
 from ...core.errors import LocksmithError
@@ -22,6 +22,7 @@ from ..widgets import (
     LineEdit,
     Page,
     PasswordField,
+    SensitiveTextEdit,
     fade_in,
     hrow,
     label,
@@ -115,8 +116,9 @@ class KeysPage(Page):
         for ident in self.store.identities:
             created = time.strftime("%d %b %Y", time.localtime(ident.created))
             lock = "Passphrase protected" if ident.is_locked else "Not passphrase protected"
-            needs_unlock = ident.can_sign and ident.verify_raw is None
-            kind = ("Post-quantum, unlock to add signing" if needs_unlock else
+            needs_unlock = not ident.pair_checked or (ident.can_sign and ident.verify_raw is None)
+            kind = ("Unverified; unlock to check key pair" if not ident.pair_checked else
+                    "Post-quantum, unlock to add signing" if needs_unlock else
                     "Post-quantum, signs" if ident.can_sign else "Classical")
             sealed = "  ·  sealed to this device's TPM" if ident.is_sealed else ""
             row = _KeyRow(ident.name, fingerprint(ident.key_raw),
@@ -130,14 +132,15 @@ class KeysPage(Page):
                 row.action("shield", "Add post-quantum protection and signing (ML-KEM-768, ML-DSA-65)",
                            lambda _=0, i=ident: self._upgrade(i))
             if needs_unlock:
-                row.action("fingerprint", "Unlock once to add its signing keys to the public key",
+                row.action("fingerprint", "Unlock and check this identity's private/public pair",
                            lambda _=0, i=ident: self._remember_verify(i))
             row.action("lock", "Change the passphrase" if ident.is_locked else "Add a passphrase",
                        lambda _=0, i=ident: self._set_passphrase(i))
-            row.action("copy", "Copy public key", lambda _=0, i=ident: self._copy(i.key_text))
-            row.action("share", "Copy as an age recipient (for age and rage)",
-                       lambda _=0, i=ident: self._copy_age(i))
-            row.action("qr", "Show public key as QR", lambda _=0, i=ident: show_key_qr(i.name, i.key_raw))
+            if ident.pair_checked:
+                row.action("copy", "Copy public key", lambda _=0, i=ident: self._copy(i.key_text))
+                row.action("share", "Copy as an age recipient (for age and rage)",
+                           lambda _=0, i=ident: self._copy_age(i))
+                row.action("qr", "Show public key as QR", lambda _=0, i=ident: show_key_qr(i.name, i.key_raw))
             row.action("download", "Export backup", lambda _=0, i=ident: self._export(i))
             row.action("message", "Show backup words", lambda _=0, i=ident: self._backup_words(i))
             row.action("file", "Save a printable paper backup (QR code and words)",
@@ -342,13 +345,19 @@ class KeysPage(Page):
                                               "Identity backups (*.json);;All files (*)")
         if not path:
             return
-        try:
-            ident = self.store.import_identity(Path(path))
-        except LocksmithError as e:
-            dialogs.error(str(e))
-            return
-        self.reload(True)
-        toast(f"Imported “{ident.name}”", "download")
+        def attempt(password=None):
+            def failed(message, kind):
+                if kind == "WrongKeyError" and password is None:
+                    secret = dialogs.prompt("Check identity backup", "Unlock the backup to verify that its private "
+                                            "key matches the public key.", "Passphrase", secret=True, ok="Import")
+                    if secret:
+                        attempt(secret)
+                else:
+                    dialogs.error(message)
+            run_task(lambda r, c: self.store.import_identity(Path(path), password),
+                     lambda ident: (self.reload(True), toast(f"Imported “{ident.name}”", "download")),
+                     failed, parent=self)
+        attempt()
 
     # ── words and shares: the raw private key, for restoring on any device ──
 
@@ -456,7 +465,7 @@ class KeysPage(Page):
                   width=620, icon="refresh")
         name = LineEdit("Name, e.g. “Work laptop”")
         s.add(name)
-        box = QPlainTextEdit()
+        box = SensitiveTextEdit()
         box.setPlaceholderText("Backup words, or one share per line")
         box.setProperty("mono", "true")
         box.setMinimumHeight(160)
@@ -520,12 +529,11 @@ class KeysPage(Page):
     def _remember_verify(self, ident):
         passphrase = None
         if ident.is_locked:
-            passphrase = dialogs.prompt("Identity passphrase", f"Unlock “{ident.name}” once to add its signing "
-                                        "keys to its public key.", "Passphrase", secret=True, ok="Unlock")
+            passphrase = dialogs.prompt("Identity passphrase", f"Unlock “{ident.name}” to check its private/public pair.", "Passphrase", secret=True, ok="Unlock")
             if not passphrase:
                 return
         run_task(lambda r, c: self.store.remember_verify(ident, passphrase),
-                 lambda i: (self.reload(), toast(f"“{i.name}” can sign. Share its new public key.", "fingerprint")),
+                 lambda i: (self.reload(), toast(f"Checked the key pair for “{i.name}”.", "fingerprint")),
                  lambda m, k: dialogs.error(m), parent=self)
 
     def _upgrade(self, ident):

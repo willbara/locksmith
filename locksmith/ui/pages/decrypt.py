@@ -6,10 +6,10 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QFrame, QScrollArea, QVBoxLayout, QWidget
 
-from ...core import age, engine, kdf, parity, sshkeys
+from ...core import age, engine, kdf, sshkeys
 from ...core.engine import AccessChange, DecryptKeys
 from ...core.errors import LocksmithError
-from ...core.osutil import opens_as_program
+from ...core.osutil import keeps_files_private, opens_as_program, shared_volumes_allowed
 from ...core.tools import display_text, estimate_entropy, same_secret, strength_label
 from .. import dialogs
 from ..dialogs import Sheet
@@ -106,13 +106,15 @@ class DecryptPage(Page):
         self.verify_only = ToggleRow("Verify only",
                                      "Check every chunk is authentic without writing any files.")
         self.verify_only.toggled.connect(lambda on: self.go.setText("Verify" if on else "Decrypt"))
-        self.delete_after = ToggleRow("Delete encrypted file afterwards",
-                                      "Remove the .locksmith file once it has been decrypted.",
-                                      settings["delete_after_decrypt"])
+        self.require_signer = ToggleRow("Require a checked signer", "Verification must find a valid signature "
+                                        "from your own key or a contact whose fingerprint you checked.")
+        self.require_signer.setEnabled(False)
+        self.verify_only.toggled.connect(self.require_signer.setEnabled)
         self.threads = Dropdown(THREADS)
         self.threads.set_value(settings["threads"])
         opts.add(self.verify_only)
-        opts.add(self.delete_after)
+        opts.add(self.require_signer)
+        opts.add(label("Encrypted originals and recovery files are kept.", "caption"))
         opts.add(Field("Worker threads", self.threads))
         self.add(opts)
 
@@ -249,7 +251,7 @@ class DecryptPage(Page):
                 return None
         return data, passphrase
 
-    def _key_source(self):
+    def _key_source(self, approved_kdf=()):
         """Snapshot the unlock inputs on the UI thread; returns a builder for the worker, or None
         when the user cancelled."""
         ssh = self._ssh_source()
@@ -272,31 +274,39 @@ class DecryptPage(Page):
             identities = [ident.private_raw(passphrase)] if ident else self.store.unlocked_private_keys()
             ssh_keys = [sshkeys.load_identity(ssh_data, ssh_passphrase)] if ssh_data else []
             return DecryptKeys(password=password, keyfile=keyfile, identities=identities, verifiers=verifiers,
-                               own_keys=own, ssh=ssh_keys, trusted=trusted)
+                               own_keys=own, ssh=ssh_keys, trusted=trusted, approved_kdf=approved_kdf)
         return build
 
     @staticmethod
-    def _kdf_cost_ok(paths, pasted, ages) -> bool:
-        infos = []
+    def _kdf_profiles(paths, pasted, ages):
+        infos = {}
         for p in paths:
             mod = age if p in ages else engine
             try:
-                infos.append(mod.inspect_bytes(pasted[p]) if p in pasted else mod.inspect(Path(p)))
+                infos[p] = mod.inspect_bytes(pasted[p]) if p in pasted else mod.inspect(Path(p))
             except (LocksmithError, OSError):
                 continue   # reported when the file is opened
-        return confirm_kdf_cost(infos)
+        return {p: kdf.profile(info.password_slots) for p, info in infos.items()} if confirm_kdf_cost(infos.values()) else None
 
     def start(self):
         paths = self.files.paths()
         if not paths or self.task is not None:
             return
         verify = self.verify_only.isChecked()
-        delete = self.delete_after.isChecked() and not verify
+        strict = verify and self.require_signer.isChecked()
         out_dir = self.output.directory()
         threads = self.threads.value()
         pasted = dict(self.pasted)
         ages = {p for p in paths if self._is_age(p)}
-        if (self.password.text() or self.keyfile.path) and not self._kdf_cost_ok(paths, pasted, ages):
+        profiles = self._kdf_profiles(paths, pasted, ages) if self.password.text() or self.keyfile.path else {}
+        if profiles is None:
+            return
+        shared = [] if verify else self._shared_destinations(paths, pasted, out_dir)
+        if shared and not dialogs.confirm(
+                "This drive can't keep files private",
+                f"{shared[0]} is on a drive that keeps no permissions, such as a FAT32 or exFAT USB stick. Anyone "
+                "who can use this drive, or this computer, can read what is decrypted there. Decrypt there anyway?",
+                ok="Decrypt anyway", icon="alert"):
             return
         build_keys = self._key_source()
         if build_keys is None:
@@ -305,14 +315,21 @@ class DecryptPage(Page):
         partial = self._partial = []
 
         def work(report, cancel):
+            if shared:
+                with shared_volumes_allowed():
+                    return decrypt_all(report, cancel)
+            return decrypt_all(report, cancel)
+
+        def decrypt_all(report, cancel):
             keys = build_keys()
             n = len(paths)
             for i, p in enumerate(paths):
+                keys.approved_kdf = profiles.get(p, ())
                 def sub(frac, stage, i=i):
                     report(None if frac is None else (i + frac) / n,
                            stage + (f"  ·  {i + 1} of {n}" if n > 1 else ""))
                 if p in ages:
-                    result = self._open_age(p, pasted.get(p), keys, out_dir, verify, delete, sub, cancel)
+                    result = self._open_age(p, pasted.get(p), keys, out_dir, verify, sub, cancel)
                 elif verify:
                     res = engine.verify_path(Path(p), keys, threads, sub, cancel)
                     result = ("verified", p, {**res.meta, "_signature": res.signature, "_intent": res.intent,
@@ -323,14 +340,11 @@ class DecryptPage(Page):
                     r = engine.decrypt_path(Path(p), out_dir, keys, threads, sub, cancel)
                     meta = {**r.meta, "_skipped": r.skipped, "_signature": r.signature, "_intent": r.intent,
                             "_by_key": r.opened_with_key}
-                    # The source may be the only copy: delete it only when the core
-                    # confirms everything was restored and is on disk.
-                    if delete and r.complete:
-                        Path(p).unlink(missing_ok=True)
-                        Path(p + parity.EXTENSION).unlink(missing_ok=True)   # its recovery data, if any
-                    elif delete:
-                        meta["_kept"] = True
                     result = ("file", r.path, meta)
+                if strict:
+                    signer = result[2].get("_signature")
+                    if signer is None or not signer.verified or signer.key not in keys.trusted:
+                        raise LocksmithError("Encrypted content intact, but no checked signer verified this file.")
                 if p in pasted:
                     Path(p).unlink(missing_ok=True)  # only a temporary copy of the paste
                 partial.append((p, result))   # kept if a later item fails: see _take_partial
@@ -362,10 +376,12 @@ class DecryptPage(Page):
             dialogs.error("This file uses format version 1, where every part of the file depends on its key "
                           "slots. Decrypt it and encrypt it again to change who can open it.", "Can't change this file")
             return
+        if (self.password.text() or self.keyfile.path) and not confirm_kdf_cost([info]):
+            return
         change = self._access_sheet(path, info)
         if change is None:
             return
-        build_keys = self._key_source()
+        build_keys = self._key_source(kdf.profile(info.password_slots))
         if build_keys is not None:
             self._run_access(path, change, build_keys, allow_lockout=False)
 
@@ -441,9 +457,26 @@ class DecryptPage(Page):
             return None
         return change
 
+    @staticmethod
+    def _shared_destinations(paths, pasted, out_dir) -> list[Path]:
+        """Folders plaintext would be written to that can't keep files private (Windows: FAT32, exFAT)."""
+        folders = {DecryptPage._paste_output(out_dir) if p in pasted else Path(out_dir) if out_dir else Path(p).parent
+                   for p in paths}
+        shared = []
+        for folder in sorted(folders):
+            existing = next((a for a in (folder, *folder.parents) if a.exists()), None)
+            try:
+                private = existing is None or keeps_files_private(existing)
+            except OSError:
+                private = True   # the core checks again when it creates the file, and refuses
+            if not private:
+                shared.append(folder)
+        return shared
+
     def _run_access(self, path: Path, change: AccessChange, build_keys, allow_lockout: bool):
         def work(report, cancel):
-            return engine.change_access(path, build_keys(), change, allow_lockout, report, cancel)
+            with shared_volumes_allowed():   # writes ciphertext and recovery data only
+                return engine.change_access(path, build_keys(), change, allow_lockout, report, cancel)
 
         def done(res):
             self._finish()
@@ -469,9 +502,9 @@ class DecryptPage(Page):
         self._update_state()
 
     @staticmethod
-    def _open_age(p, blob, keys: DecryptKeys, out_dir, verify, delete, progress, cancel):
+    def _open_age(p, blob, keys: DecryptKeys, out_dir, verify, progress, cancel):
         """An age file or pasted age message: opened with the same password, identities and SSH key."""
-        akeys = age.Keys(identities=keys.identities, ssh=keys.ssh, passphrase=keys.password)
+        akeys = age.Keys(identities=keys.identities, ssh=keys.ssh, passphrase=keys.password, approved_kdf=keys.approved_kdf)
         if verify and blob is None:
             res = age.verify_path(Path(p), akeys, progress, cancel)
             return ("verified", p, {**res.meta, "_signature": None})
@@ -485,11 +518,6 @@ class DecryptPage(Page):
             return ("file", res.path, {**res.meta, "_signature": None})
         res = age.decrypt_path(Path(p), out_dir, akeys, progress, cancel)
         meta = {**res.meta, "_signature": None}
-        if delete and res.complete:
-            Path(p).unlink(missing_ok=True)
-            Path(p + parity.EXTENSION).unlink(missing_ok=True)
-        elif delete:
-            meta["_kept"] = True
         return ("file", res.path, meta)
 
     @staticmethod
@@ -543,13 +571,10 @@ class DecryptPage(Page):
         self.passphrase.clear()
         verified = [r for r in results if r[0] == "verified"]
         if verified:
-            toast(f"All chunks authentic in {len(verified)} file{'s' if len(verified) != 1 else ''}",
+            toast(f"Encrypted content intact in {len(verified)} file{'s' if len(verified) != 1 else ''}",
                   "shield")
         else:
-            kept = sum(1 for r in results if r[2].get("_kept"))
-            toast(f"Decrypted {len(results)} item{'s' if len(results) != 1 else ''}"
-                  + (f", kept {kept} encrypted file{'s' if kept != 1 else ''}" if kept else ""),
-                  "alert" if kept else "unlock", 4000 if kept else 3200)
+            toast(f"Decrypted {len(results)} item{'s' if len(results) != 1 else ''}; originals kept", "unlock")
         self._show_results(results)
 
     def _failed(self, msg, kind=""):
@@ -611,7 +636,7 @@ class DecryptPage(Page):
             dialogs_needed = True
         elif kind == "verified":
             card.add(hrow(label(engine.safe_name(meta.get("name") or Path(value).name), "mono", wrap=False), None,
-                          label("✓  Authentic", "caption", wrap=False)))
+                          label("✓  Encrypted content intact", "caption", wrap=False)))
             dialogs_needed = False
         else:
             path = Path(value)
@@ -636,10 +661,6 @@ class DecryptPage(Page):
             shown = ", ".join(display_text(name, 120) for name in skipped[:5]) + ("…" if len(skipped) > 5 else "")
             card.add(label(f"Left out {len(skipped)} unsafe item{'s' if len(skipped) != 1 else ''} "
                            f"(links pointing outside the folder or device files): {shown}", "caption"))
-        if meta.get("_kept"):
-            why = ("some items were left out" if skipped else
-                   "the decrypted copy could not be confirmed as complete and saved to disk")
-            card.add(label(f"The encrypted file was not deleted because {why}.", "caption"))
         self.result_box.addWidget(card)
         fade_in(card, 300, rise=6)
         if dialogs_needed:

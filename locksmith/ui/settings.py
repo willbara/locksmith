@@ -23,8 +23,7 @@ DEFAULTS = {
     "hide_recipients": True,
     "bundle": False,
     "armor": False,
-    "shred_after": False,
-    "delete_after_decrypt": False,
+    "verify_output": False,
     "confirm_shred": True,
     "auto_lock": 10,        # minutes of inactivity; 0 = never
     "strip_metadata": False,

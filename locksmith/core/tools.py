@@ -607,23 +607,18 @@ def shamir_combine(texts: list[str]) -> bytes:
 
 # ── shredding ────────────────────────────────────────────────────────────────
 
-def shred(path: Path, passes: int = 1, cancel: threading.Event | None = None, recovery_data: bool = False):
+def shred(path: Path, passes: int = 1, cancel: threading.Event | None = None):
     """Best-effort overwrite then delete. Not reliable on SSDs or on
     copy-on-write filesystems such as btrfs, where old blocks may survive.
 
     A link given directly is refused: removing it would leave the data it points to in
     place while looking shredded. Links inside a folder are only unlinked, which is right
-    for them: what they point to is not part of the folder. ``recovery_data``: also shred the
-    file's ``.lpar`` sidecar, which can hold enough of it to rebuild it (audit B2)."""
+    for them: what they point to is not part of the folder. Never infer consent to destroy a
+    neighboring file from its name; select any recovery data separately."""
     path = Path(path)
     if is_link(path):
         raise LocksmithError(f"{path.name} is a link. Add the file or folder it points to instead.")
     _shred(path, passes, cancel)
-    if recovery_data:
-        from .parity import EXTENSION
-        side = path.with_name(path.name + EXTENSION)
-        if side.is_file() and not is_link(side):
-            _shred(side, passes, cancel)
 
 
 def _shred(path: Path, passes: int, cancel: threading.Event | None):
@@ -664,9 +659,7 @@ def _shred(path: Path, passes: int, cancel: threading.Event | None):
                 f.write(os.urandom(n))
                 left -= n
             os.fsync(f.fileno())
-    scrambled = path.with_name(secrets.token_hex(8))
-    os.replace(path, scrambled)
-    scrambled.unlink()
+    path.unlink()  # don't rename over an unrelated entry; names are not a wipe guarantee
 
 
 def _remove_link(path: Path):
@@ -771,8 +764,8 @@ def join_parts(parts: list[Path], out_dir: Path | None = None) -> Path:
         # armor line would otherwise become a runnable x.bat (audit B12).
         base += ENCRYPTED_SUFFIXES[kind]
     out_dir = Path(out_dir) if out_dir else parts[0].parent
-    from .engine import unique_path
-    target = unique_path(out_dir / base)
+    from .engine import publish_new
+    target = out_dir / base
     # Build under a temporary name, so a failed join never leaves a truncated file
     # under the real name.
     tmp = temp_path(out_dir)
@@ -784,11 +777,11 @@ def join_parts(parts: list[Path], out_dir: Path | None = None) -> Path:
                         out.write(block)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(tmp, target)
+        inherit_zone_identifier(parts, tmp)
+        target = publish_new(tmp, target)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    inherit_zone_identifier(parts, target)   # parts from a download keep their Mark of the Web
     fsync_dir(out_dir)
     return target
 

@@ -158,7 +158,7 @@ def test_files_and_folders(tmp_path):
     rcpt = [age.Recipient("X25519", public_from_private(sk))]
     src = tmp_path / "report.pdf"
     src.write_bytes(b"%PDF " + os.urandom(100_000))
-    enc = age.encrypt_paths([src], tmp_path / "enc", rcpt, verify=True)
+    enc = age.encrypt_paths([src], tmp_path / "enc", rcpt, verify=True, require_directory_sync=False)
     assert enc.name == "report.pdf.age" and age.is_age_file(enc)
     res = age.decrypt_path(enc, tmp_path / "dec", age.Keys(identities=[sk]))
     assert res.path.name == "report.pdf" and res.path.read_bytes() == src.read_bytes()
@@ -196,14 +196,16 @@ def test_verify_catches_corruption_on_disk(tmp_path, monkeypatch):
     import os
     src = tmp_path / "a.bin"
     src.write_bytes(os.urandom(200_000))
-    real = age.encrypt_stream
+    real = age.open_source
 
-    def corrupt(src_, out, *a, **k):
-        key = real(src_, out, *a, **k)
-        out.seek(-50, os.SEEK_END)
-        out.write(b"\x00" * 10)
-        return key
-    monkeypatch.setattr(age, "encrypt_stream", corrupt)
+    def corrupt(path):
+        with open(path, 'r+b') as out:
+            out.seek(-50, os.SEEK_END)
+            original = out.read(1)[0]
+            out.seek(-1, os.SEEK_CUR)
+            out.write(bytes([original ^ 1]))
+        return real(path)
+    monkeypatch.setattr(age, "open_source", corrupt)
     with pytest.raises(age.AgePayloadError):
         age.encrypt_paths([src], tmp_path / "enc", [age.Recipient("X25519", os.urandom(32))], verify=True)
     assert list((tmp_path / "enc").iterdir()) == []

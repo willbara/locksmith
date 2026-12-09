@@ -144,7 +144,7 @@ def test_signed_files_and_folders_on_disk(tmp_path, alice):
     keys_ = DecryptKeys(password="pw", verifiers=[alice[1]])
     for armor in (False, True):
         enc = engine.encrypt_paths([folder], tmp_path / f"enc{armor}", EncryptOptions(
-            password="pw", signer=alice[0], armor=armor, **FAST), verify=True)
+            password="pw", signer=alice[0], armor=armor, **FAST), verify=True, require_directory_sync=False)
         res = engine.decrypt_path(enc, tmp_path / f"dec{armor}", keys_)
         assert (res.path / "sub" / "a.txt").read_text(encoding="utf-8") == "a" and res.signature.verified
         assert engine.verify_path(enc, keys_).signature.verified

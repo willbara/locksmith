@@ -30,7 +30,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import stat
 import struct
 import threading
 from collections.abc import Callable
@@ -162,10 +161,10 @@ class _Checker:
 # ── creating ─────────────────────────────────────────────────────────────────
 
 def create(path: Path, level: str = "5", out: Path | None = None, progress: Progress | None = None,
-           cancel: threading.Event | None = None) -> Path:
+           cancel: threading.Event | None = None, *, previous=None) -> Path:
     """Write recovery data for ``path`` to ``out`` (by default ``path`` + ``.lpar``)."""
-    from .engine import create_private
-    from .osutil import fsync_dir, temp_path
+    from .engine import create_private, publish_new
+    from .osutil import fsync_dir, rename_new, temp_path
     path = Path(path)
     out = Path(out) if out else path.with_name(path.name + EXTENSION)
     report = _Checker(progress, cancel)
@@ -226,10 +225,30 @@ def create(path: Path, level: str = "5", out: Path | None = None, progress: Prog
                 w.write(meta + checksum + struct.pack(">I", len(meta)) + END_MAGIC)
                 w.flush()
                 os.fsync(w.fileno())
-            os.replace(tmp, out)
-            # No more readable than the file it describes: the owner can always write it, others may
-            # read it only where they can read the file (audit B2).
-            os.chmod(out, 0o600 | (stat.S_IMODE(os.stat(path).st_mode) & 0o044))
+            if previous is not None:
+                # The caller checked this specific sidecar before asking to regenerate it.
+                # Move, don't overwrite. If the directory changes at any point, both
+                # old and intervening objects survive (including an unrelated .lpar).
+                if _version(out) != previous:
+                    raise LocksmithError('Recovery data changed since it was checked; nothing replaced.')
+                kept = publish_new(out, out.with_name(out.name + '.previous'))
+                try:
+                    if _version(kept)[:-1] != previous[:-1]:  # a rename changes ctime
+                        raise LocksmithError('Recovery data was replaced; nothing discarded.')
+                    rename_new(tmp, out)
+                except BaseException:
+                    if not os.path.lexists(out):
+                        rename_new(kept, out)
+                    raise
+                # The old data was verified above. Kept beside the file it could rebuild what the file was
+                # before, such as the slots of a password that was just removed from it.
+                try:
+                    kept.unlink()
+                except OSError as e:
+                    raise LocksmithError(f"New recovery data was saved, but the old copy {kept.name} could not "
+                                         "be removed. Delete it yourself.") from e
+            else:
+                rename_new(tmp, out)  # a keyfile or other .lpar neighbor is never replaced
             fsync_dir(out.parent)
         except BaseException:
             tmp.unlink(missing_ok=True)
@@ -335,6 +354,10 @@ class Report:
     blocks: int = 0                                    # data blocks in the file the sidecar describes
     sha256: str = ""                                   # what a repair must produce, as the sidecar says
 
+    old_size: int = 0
+    new_size: int = 0
+    versions: tuple = ()
+
     @property
     def rebuilt_fraction(self) -> float:
         """How much of the file a repair would write from the recovery data."""
@@ -345,10 +368,17 @@ class Report:
         return not self.intact and self.unrepairable == 0
 
 
+def _version(path):
+    s = path.stat()
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
 def check(path: Path, lpar: Path | None = None, progress: Progress | None = None,
           cancel: threading.Event | None = None) -> Report:
     path = Path(path)
-    rec = read_recovery(Path(lpar) if lpar else path.with_name(path.name + EXTENSION))
+    side = Path(lpar) if lpar else path.with_name(path.name + EXTENSION)
+    versions = _version(path), _version(side)
+    rec = read_recovery(side)
     report = _Checker(progress, cancel)
     lay = rec.lay
     damaged = []
@@ -374,6 +404,9 @@ def check(path: Path, lpar: Path | None = None, progress: Progress | None = None
             per_stripe[lay.stripe_of(b)[0]] = per_stripe.get(lay.stripe_of(b)[0], 0) + 1
         result.unrepairable = sum(1 for j, bad in per_stripe.items()
                                   if bad > sum(good_parity[j * lay.m + i] for i in range(lay.m)))
+    if versions != (_version(path), _version(side)):
+        raise LocksmithError("The file or recovery data changed during the check.")
+    result.old_size, result.new_size, result.versions = actual, lay.size, versions
     report(1.0, "Checked")
     return result
 
@@ -389,15 +422,16 @@ def _good_parity(path: Path, rec: Recovery, lpar: Path | None) -> list[bool]:
 
 
 def repair(path: Path, lpar: Path | None = None, progress: Progress | None = None,
-           cancel: threading.Event | None = None) -> Report:
-    """Rebuild a damaged file. The repaired file takes the original name once its SHA-256 matches;
-    the damaged original is kept beside it as ``name.damaged``. Nothing changes when the damage is
-    more than the recovery data can repair."""
-    from .engine import create_private, unique_path
+           cancel: threading.Event | None = None, expected: Report | None = None) -> Report:
+    """Publish a separate repaired copy only after the confirmed digest matches.
+    Neither input is replaced. If expected is supplied, both must still match the preview."""
+    from .engine import create_private, publish_new
     from .osutil import copy_zone_identifier, fsync_dir, temp_path
     path = Path(path)
     lpar_path = Path(lpar) if lpar else path.with_name(path.name + EXTENSION)
     result = check(path, lpar_path, progress, cancel)
+    if expected is not None and expected != result:
+        raise LocksmithError("The source or recovery data changed after the preview. Check it again.")
     if result.intact:
         return result
     if result.unrepairable:
@@ -450,22 +484,18 @@ def repair(path: Path, lpar: Path | None = None, progress: Progress | None = Non
         with open(tmp, "rb") as f:
             while piece := f.read(4 << 20):
                 whole.update(piece)
-        if whole.digest() != rec.sha256:
+        if whole.hexdigest() != result.sha256 or whole.digest() != rec.sha256:
             raise LocksmithError("The repair didn't reproduce the original file, so nothing was changed.")
         _check_still_encrypted(path, tmp)
-        kept = unique_path(path.with_name(path.name + ".damaged"))
-        os.replace(path, kept)
-        try:
-            os.replace(tmp, path)
-        except BaseException:
-            os.replace(kept, path)   # put the original back rather than leave neither in place
-            raise
-        copy_zone_identifier(kept, path)   # a repaired download is still a download
+        if result.versions != (_version(path), _version(lpar_path)):
+            raise LocksmithError("The source or recovery data changed during repair. Check it again.")
+        copy_zone_identifier(path, tmp)
+        repaired = publish_new(tmp, path.with_name(path.name + ".repaired"))
         fsync_dir(path.parent)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    result.repaired, result.kept = path, kept
+    result.repaired, result.kept = repaired, path
     report(1.0, "Repaired")
     return result
 

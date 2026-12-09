@@ -186,11 +186,11 @@ def test_version_1_files_are_refused(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
-def test_file_mode_is_kept(tmp_path):
+def test_rewritten_slots_default_to_private(tmp_path):
     path = _encrypt(tmp_path, password="pw")
     os.chmod(path, 0o640)
     engine.change_access(path, DecryptKeys(password="pw"), AccessChange(set_password=True, password="new", **FAST))
-    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 def test_removing_the_password_used_is_fine_when_your_identity_stays(tmp_path):

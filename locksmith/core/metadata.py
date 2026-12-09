@@ -35,13 +35,7 @@ class Stripped:
     plan: Plan
     size: int
     removed: int   # bytes of metadata removed
-    trailing: int = 0   # of those, bytes that came after the end of the image (JPEG and PNG)
-
-
-# This much data after the end of an image is more than padding: a motion photo's video, an HDR
-# gain map or a second image. It is dropped like everything else that isn't the image (it carries
-# its own metadata), but it is content, so callers say so and keep the original (see ``tally``).
-TRAILING_NOTICE = 1024
+    trailing: int = 0   # of those, bytes after the end of the image, including RIFF trailing data
 
 
 def tally(stats: dict, stripped: Stripped | None):
@@ -49,7 +43,7 @@ def tally(stats: dict, stripped: Stripped | None):
     supported (``stripped`` None), and "trailing" when the image lost data stored after it."""
     key = "unchanged" if stripped is None else "stripped"
     stats[key] = stats.get(key, 0) + 1
-    if stripped is not None and stripped.trailing >= TRAILING_NOTICE:
+    if stripped is not None and stripped.trailing > 0:
         stats["trailing"] = stats.get("trailing", 0) + 1
 
 
@@ -67,7 +61,8 @@ def plan_for(path: Path) -> Stripped | None:
     """Return a stripping plan, or None if the format is not supported."""
     path = Path(path)
     with open(path, "rb") as f:
-        kind = detect(f.read(12))
+        head = f.read(12)
+        kind = detect(head)
         if kind is None:
             return None
         size = f.seek(0, io.SEEK_END)
@@ -82,6 +77,8 @@ def plan_for(path: Path) -> Stripped | None:
     # that was left out.
     last = plan[-1]
     trailing = size - (last[0] + last[1]) if kind != "webp" and isinstance(last, tuple) else 0
+    if kind == "webp":
+        trailing = max(0, size - 8 - int.from_bytes(head[4:8], "little"))
     return Stripped(kind, plan, out, size - out, trailing)
 
 
@@ -129,40 +126,56 @@ class PlanReader(io.RawIOBase):
 
 ICC_HEADER = 128
 MAX_ICC = 4 << 20
-# Header fields that say when and on what a profile was made: date and time; device maker, model and
-# attributes; creator and profile ID (a hash of the original, which zero marks as not computed).
-_ICC_CLEARED = ((24, 36), (48, 64), (80, 100))
-# Tags naming the device (maker and model descriptions) or holding free-form metadata.
-_ICC_DEVICE_TAGS = {b"dmnd", b"dmdd", b"meta"}
+# Only typed numerical colour transforms, not named device profiles or text.
+_ICC_NUMERIC = {**dict.fromkeys((b'rXYZ', b'gXYZ', b'bXYZ', b'wtpt', b'bkpt'), b'XYZ '),
+                b'chad': b'sf32'}
 
 
 def scrub_icc(profile: bytes) -> bytes | None:
-    """An ICC profile, the same size, without what identifies a device or a moment (audit I7).
-    Device tags keep their place in the tag table under a signature no reader knows, with their
-    bytes zeroed unless a kept tag shares them. None when it isn't a well-formed profile: then it
-    is dropped, as unknown data always is."""
+    """Build a same-length, zero-filled ICC profile with only allowlisted numeric tags.
+    Keep offsets for JPEG segment splitting. Stripping metadata does not anonymize the picture."""
     if not ICC_HEADER + 4 <= len(profile) <= MAX_ICC or profile[36:40] != b"acsp" \
             or struct.unpack(">I", profile[:4])[0] != len(profile):
         return None
-    out = bytearray(profile)
-    for start, end in _ICC_CLEARED:
-        out[start:end] = bytes(end - start)
-    (count,) = struct.unpack(">I", out[128:132])
+    out = bytearray(len(profile))  # do not carry unknown tags, gaps, free text, or trailing padding
+    for start, end in ((0, 4), (8, 24), (36, 40), (64, 80)):
+        out[start:end] = profile[start:end]
+    (count,) = struct.unpack(">I", profile[128:132])
     if 132 + 12 * count > len(out):
         return None
-    entries = []
+    entries = {}
     for i in range(count):
         pos = 132 + 12 * i
-        sig, off, size = struct.unpack(">4sII", out[pos:pos + 12])
-        if off + size > len(out):
+        sig, off, size = struct.unpack_from('>4sII', profile, pos)
+        if off < 132 + 12 * count or off + size > len(out):
             return None
-        entries.append((pos, sig, off, size))
-    kept = [(off, off + size) for _, sig, off, size in entries if sig not in _ICC_DEVICE_TAGS]
-    for pos, sig, off, size in entries:
-        if sig in _ICC_DEVICE_TAGS:
-            out[pos:pos + 4] = bytes(4)
-            if not any(a < off + size and off < b for a, b in kept):
-                out[off:off + size] = bytes(size)
+        typ = profile[off:off + 4]
+        if sig in _ICC_NUMERIC:
+            if typ != _ICC_NUMERIC[sig] or size != (44 if sig == b'chad' else 20):
+                return None
+        elif sig in (b'rTRC', b'gTRC', b'bTRC', b'kTRC') and size >= 12:
+            if typ == b'curv':
+                n = int.from_bytes(profile[off+8:off+12], 'big')
+                if size != 12 + 2 * n:
+                    return None
+            elif typ == b'para':
+                kind = int.from_bytes(profile[off+8:off+10], 'big')
+                if kind > 4 or size != 12 + 4 * (1, 3, 4, 5, 7)[kind]:
+                    return None
+            else:
+                return None
+        else:
+            continue
+        if sig in entries:
+            return None
+        entries[sig] = off, size
+        out[off:off+4] = typ
+        out[off+8:off+size] = profile[off+8:off+size]
+    if not entries:
+        return None
+    struct.pack_into('>I', out, 128, len(entries))
+    for i, (sig, (off, size)) in enumerate(entries.items()):
+        struct.pack_into('>4sII', out, 132 + 12 * i, sig, off, size)
     return bytes(out)
 
 
@@ -218,6 +231,7 @@ def _plan_jpeg_segments(f, size) -> Plan:
     plan: Plan = [(0, 2)]  # SOI
     pos = 2
     scanned = False
+    icc_bytes = 0
     rewritten: set[str] = set()   # JFIF and Adobe segments are kept once
     while pos < size:
         if _read(f, pos, 1) != b"\xff":
@@ -264,7 +278,10 @@ def _plan_jpeg_segments(f, size) -> Plan:
             plan.append(_segment(0xEE, body[:12]))
         elif marker == 0xE2 and body.startswith(b"ICC_PROFILE\x00"):
             if not scanned and length - 2 > 14:   # a colour profile chunk: scrubbed once all are seen
-                whole = _read(f, pos + 4, length - 2)
+                icc_bytes += length - 2
+                if icc_bytes > MAX_ICC + 255 * 14:
+                    raise ValueError('oversized ICC profile')
+                whole = body
                 plan.append(_IccChunk(whole[:14], whole[14:]))
         elif marker in JPEG_KEEP:
             plan.append((pos, end - pos))
@@ -337,7 +354,7 @@ def _plan_png(f, size) -> Plan:
         if end > size:
             raise ValueError("truncated chunk")
         if ctype == b"iCCP":
-            chunk = _png_iccp(_read(f, pos + 8, length))
+            chunk = _png_iccp(_read(f, pos + 8, length)) if length <= MAX_ICC else None
             if chunk is not None:
                 plan.append(chunk)
         elif ctype == b"eXIf":
@@ -394,12 +411,14 @@ def _plan_webp(f, size) -> Plan:
         if pos + 8 + padded > end_of_riff:
             raise ValueError("truncated chunk")
         if fourcc == b"VP8X":
+            if length != 10:
+                raise ValueError("invalid VP8X length")
             data = bytearray(_read(f, pos + 8, length))
             data[0] &= ~0x0C & 0xFF      # clear the EXIF (0x08) and XMP (0x04) flags
             vp8x = len(chunks)
             chunks.append(_read(f, pos, 8) + bytes(data) + (b"\x00" if length & 1 else b""))
         elif fourcc == b"ICCP":
-            scrubbed = scrub_icc(_read(f, pos + 8, length)) if not icc_kept else None
+            scrubbed = scrub_icc(_read(f, pos + 8, length)) if not icc_kept and length <= MAX_ICC else None
             if scrubbed is not None:
                 icc_kept = True
                 chunks.append(b"ICCP" + struct.pack("<I", length) + scrubbed + (b"\x00" if length & 1 else b""))

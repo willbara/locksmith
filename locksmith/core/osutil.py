@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextvars
 import os
 import re
 import secrets
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 IS_WINDOWS = sys.platform == "win32"
@@ -18,10 +21,77 @@ NEW_FILE_FLAGS = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW
                   | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_BINARY", 0))
 
 
+# Windows only: a FAT32 or exFAT drive keeps no access list, so nothing created there can be private.
+# Such drives are refused, except inside ``shared_volumes_allowed`` (in the thread that entered it).
+_shared_volumes = contextvars.ContextVar("shared_volumes", default=False)
+
+
+@contextmanager
+def shared_volumes_allowed() -> Iterator[None]:
+    """Let files be created on drives that can't keep them private: for ciphertext, which is safe to share,
+    or for plaintext once the user has agreed (see ``keeps_files_private``)."""
+    token = _shared_volumes.set(True)
+    try:
+        yield
+    finally:
+        _shared_volumes.reset(token)
+
+
+def keeps_files_private(folder: Path | str) -> bool:
+    """Whether files created in ``folder`` can be made readable by this user alone."""
+    if not IS_WINDOWS:
+        return True
+    from .winprivate import persistent_acls
+    return persistent_acls(os.path.abspath(folder))
+
+
 def open_new(path: Path | str, mode: int = 0o600) -> int:
-    """Create a new file readable only by the owner (on Windows, files inherit the
-    parent folder's access list, which is per-user in the user's profile)."""
+    """Create exclusively, with private permissions from the first open."""
+    if os.name == 'nt':
+        from .winprivate import create_file
+        return create_file(os.path.abspath(path))
     return os.open(path, NEW_FILE_FLAGS, mode)
+
+
+def rename_new(src: Path, dest: Path):
+    """Move ``src`` to ``dest`` in the same folder, raising FileExistsError instead of replacing
+    anything already there."""
+    if os.name == 'nt':
+        from .winprivate import move
+        move(src, dest)  # WRITE_THROUGH without REPLACE_EXISTING
+        return
+    import errno
+    if sys.platform.startswith("linux"):
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if hasattr(libc, "renameat2"):
+            if libc.renameat2(-100, os.fsencode(src), -100, os.fsencode(dest), 1) == 0:  # RENAME_NOREPLACE
+                return
+            err = ctypes.get_errno()
+            # NFS, SMB and many FUSE file systems don't take the flag: use the fallbacks below.
+            if err not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                raise OSError(err, os.strerror(err), str(dest))
+    exists = FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
+    if os.path.isdir(src) and not os.path.islink(src):
+        # rename() can't replace a file or a non-empty folder, so only an empty folder created after
+        # this check could be lost.
+        if os.path.lexists(dest):
+            raise exists
+        os.rename(src, dest)
+        return
+    try:
+        os.link(src, dest, follow_symlinks=False)   # exclusive for regular files
+    except FileExistsError:
+        raise
+    except OSError as e:
+        if e.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise
+        # No hard links either (some SMB shares): only here is there a window between check and rename.
+        if os.path.lexists(dest):
+            raise exists from None
+        os.rename(src, dest)
+        return
+    src.unlink()   # a crash before this leaves two names; shred() only unlinks a file with several
 
 
 def temp_path(folder: Path | str) -> Path:
@@ -39,9 +109,9 @@ def is_link(path: Path | str) -> bool:
 
 def fsync_dir(path: Path) -> bool:
     """Make a rename in ``path`` durable, and say whether that was confirmed. Windows
-    has no directory fsync; there the rename itself is journaled by NTFS."""
+    has no directory fsync; a filesystem journal is not confirmation of a flush."""
     if IS_WINDOWS:
-        return True
+        return False  # directory durability was not independently confirmed
     if not hasattr(os, "O_DIRECTORY"):
         return False
     try:

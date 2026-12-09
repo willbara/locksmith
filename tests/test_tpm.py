@@ -59,7 +59,7 @@ def test_export_is_portable_and_unseal_restores(tmp_path):
     store.export_identity(ident, backup)
     data = json.loads(backup.read_text())
     assert data["sealed"] is None and data["locked"], "backups must work on other machines"
-    other = keys.KeyStore(tmp_path / "elsewhere").import_identity(backup)
+    other = keys.KeyStore(tmp_path / "elsewhere").import_identity(backup, 'pass')
     assert _roundtrip(tmp_path, other, "pass", "imported") == "sealed identity works"
     store.unseal(ident)
     assert not ident.is_sealed and ident.locked and _roundtrip(tmp_path, ident, "pass", "u") == "sealed identity works"

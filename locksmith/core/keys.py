@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
+import functools
 import hashlib
 import hmac
 import json
@@ -27,6 +29,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import threading
 import time
 import unicodedata
 from dataclasses import asdict, dataclass, fields, replace
@@ -198,11 +201,16 @@ def write_secret_file(path: Path, data: str | bytes):
             f.write(data.encode() if isinstance(data, str) else data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        if os.name == 'nt':
+            from .winprivate import move
+            move(tmp, path, replace=True)
+        else:
+            os.replace(tmp, path)
+            if not fsync_dir(path.parent):
+                raise OSError('File replaced, but directory sync failed. Reload before making further changes.')
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    fsync_dir(path.parent)
 
 
 def _norm(passphrase: str) -> bytes:
@@ -405,6 +413,7 @@ class Identity:
     # public key. Only a cache: derived again whenever the private key is unlocked, and
     # older versions drop it on save.
     verify: str | None = None
+    pair_checked: bool = False  # local store only; never accepted from a backup
 
     @property
     def public_raw(self) -> bytes:
@@ -473,6 +482,7 @@ class Identity:
         else:
             raise LocksmithError(f"“{self.name}” has no private key.")
         self._check_pair(raw)
+        self.pair_checked = True
         if len(raw) == HYBRID_PRIVATE_LEN:
             self.verify = base64.b64encode(verify_key(raw)).decode()   # refresh the cache
         return raw
@@ -483,6 +493,8 @@ class Identity:
             kdf_name, params = lk["kdf"], lk["p"]
         except (KeyError, TypeError, ValueError, binascii.Error):
             raise LocksmithError(f"The protected key of “{self.name}” is damaged.") from None
+        kdf.validate(kdf_name, params)
+        kdf.check_budget([{'kdf': kdf_name, 'params': params}], ())
         # NFC first; fall back to the raw bytes in case a key was protected before
         # normalisation was added.
         attempts = [_norm(passphrase)]
@@ -598,6 +610,7 @@ def _from_dict(cls, data):
     if not isinstance(obj.name, str) or not isinstance(obj.public, str):
         raise TypeError
     if cls is Identity:
+        obj.pair_checked = obj.pair_checked is True
         if sum(x is not None for x in (obj.private, obj.locked, obj.sealed)) != 1:
             raise TypeError
         # A mistyped field would fail later, outside LocksmithError, and block every decrypt.
@@ -621,6 +634,31 @@ def _from_dict(cls, data):
     return obj
 
 
+def _transaction(method):
+    """Save a private draft before exposing new state to UI readers. Preserve row identities."""
+    @functools.wraps(method)
+    def mutate(self, *args, **kwargs):
+        with self._mutex:
+            draft = copy.copy(self)
+            originals = [*self.identities, *self.contacts]
+            copies = {id(obj): replace(obj) for obj in originals}
+            draft.identities = [copies[id(obj)] for obj in self.identities]
+            draft.contacts = [copies[id(obj)] for obj in self.contacts]
+            for arg in (*args, *kwargs.values()):
+                if isinstance(arg, (Identity, Contact)) and id(arg) not in copies:
+                    raise LocksmithError('This key is no longer in the store. Reload before editing.')
+            result = method(draft, *(copies.get(id(a), a) for a in args),
+                            **{k: copies.get(id(v), v) for k, v in kwargs.items()})
+            back = {id(copies[id(obj)]): obj for obj in originals}
+            for obj in originals:
+                _assign(obj, copies[id(obj)])
+            self.identities = [back.get(id(obj), obj) for obj in draft.identities]
+            self.contacts = [back.get(id(obj), obj) for obj in draft.contacts]
+            self._revision = draft._revision
+            return back.get(id(result), result)
+    return mutate
+
+
 class KeyStore:
     def __init__(self, directory: Path | None = None):
         self.dir = directory or config_dir()
@@ -630,6 +668,8 @@ class KeyStore:
         self.contacts: list[Contact] = []
         self.problem: str | None = None   # shown to the user when loading had trouble
         self._unreadable: dict[str, list] = {"identities": [], "contacts": []}
+        self._mutex = threading.RLock()
+        self._revision = None
         self.load()
 
     def load(self):
@@ -638,13 +678,14 @@ class KeyStore:
         if not self.path.exists():
             return
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = self.path.read_bytes()
+            self._revision = hashlib.sha256(raw).digest()
+            data = json.loads(raw)
             if not isinstance(data, dict):
                 raise ValueError
-        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
-            backup = self.path.with_name(f"keys.json.unreadable-{time.strftime('%Y%m%d-%H%M%S')}")
-            shutil.copy2(self.path, backup)
-            os.chmod(backup, 0o600)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            backup = self.path.with_name(f"keys.json.unreadable-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}")
+            write_secret_file(backup, raw)
             self.problem = (f"Your key file could not be read. A copy was kept at {backup}. "
                             "New keys will be saved to a fresh file.")
             return
@@ -661,21 +702,32 @@ class KeyStore:
                     self._unreadable[key].append(entry)
         for ident in self.identities:
             # Identities without a passphrase or TPM seal can always show their verify keys.
-            if ident.private and ident.is_post_quantum:
+            if ident.private:
                 try:
                     ident.private_raw()
                 except LocksmithError:
-                    pass   # reported when the identity is used
+                    ident.pair_checked = False   # never enable a damaged identity as an own recipient
         bad = sum(map(len, self._unreadable.values()))
         if bad:
             self.problem = (f"{bad} saved key{'s' if bad != 1 else ''} could not be read and "
                             f"{'were' if bad != 1 else 'was'} left untouched in keys.json.")
 
     def save(self):
-        data = {"identities": [asdict(i) for i in self.identities] + self._unreadable["identities"],
-                "contacts": [asdict(c) for c in self.contacts] + self._unreadable["contacts"]}
-        write_secret_file(self.path, json.dumps(data, indent=2))
+        from .storelock import locked
+        with self._mutex, locked(self.dir):
+            data = {"identities": [asdict(i) for i in self.identities] + self._unreadable["identities"],
+                    "contacts": [asdict(c) for c in self.contacts] + self._unreadable["contacts"]}
+            encoded = json.dumps(data, indent=2).encode()
+            try:
+                current = hashlib.sha256(self.path.read_bytes()).digest()
+            except FileNotFoundError:
+                current = None
+            if current != self._revision:
+                raise LocksmithError("The key store changed on disk. Restart Locksmith before editing keys.")
+            write_secret_file(self.path, encoded)
+            self._revision = hashlib.sha256(encoded).digest()
 
+    @_transaction
     def generate(self, name: str, passphrase: str | None = None, post_quantum: bool = True) -> Identity:
         raw = X25519PrivateKey.generate().private_bytes_raw()
         if post_quantum:
@@ -697,6 +749,7 @@ class KeyStore:
             raise
         return ident
 
+    @_transaction
     def upgrade(self, ident: Identity, passphrase: str | None = None) -> Identity:
         """Add an ML-KEM key to a classical identity. The X25519 part is kept, so
         files already encrypted to it still open; the public key changes and should
@@ -723,6 +776,7 @@ class KeyStore:
             raise
         return ident
 
+    @_transaction
     def set_passphrase(self, ident: Identity, current: str | None, new: str | None) -> Identity:
         """Add, change or (``new`` None) remove an identity's passphrase. A TPM seal is kept."""
         raw = ident.private_raw(current)
@@ -745,6 +799,7 @@ class KeyStore:
         """Identities whose private key is stored as it is: no passphrase and no TPM seal."""
         return [i for i in self.identities if i.private is not None]
 
+    @_transaction
     def seal(self, ident: Identity) -> Identity:
         """Seal an identity's stored key to this machine's TPM."""
         if not ident.is_sealed:
@@ -752,6 +807,7 @@ class KeyStore:
             self.save()
         return ident
 
+    @_transaction
     def unseal(self, ident: Identity) -> Identity:
         """Remove TPM sealing, keeping the key (and any passphrase) portable again."""
         if ident.is_sealed:
@@ -773,6 +829,7 @@ class KeyStore:
         ident.sealed_locked = ident.locked is not None
         ident.private = ident.locked = None
 
+    @_transaction
     def remember_verify(self, ident: Identity, passphrase: str | None = None) -> Identity:
         """Unlock a hybrid identity once so its full public key (with verify keys) is known."""
         ident.private_raw(passphrase)
@@ -786,6 +843,7 @@ class KeyStore:
 
     @staticmethod
     def _store_private(ident: Identity, raw: bytes, passphrase: str | None):
+        ident.pair_checked = True  # generated or derived from validated private bytes
         if passphrase:
             ident.locked = _protect(raw, passphrase)
         else:
@@ -796,12 +854,14 @@ class KeyStore:
         part = encryption_part(raw)
         return next((c for c in self.contacts if c.public_raw == part), None)
 
+    @_transaction
     def mark_checked(self, contact: Contact) -> Contact:
         """Record that the user compared this contact's fingerprint with its owner."""
         contact.checked = True
         self.save()
         return contact
 
+    @_transaction
     def add_contact(self, name: str, public_text: str) -> Contact:
         raw = decode_recipient(public_text)
         encoded = sshkeys.parse_recipient(public_text).text if sshkeys.is_ssh_text(public_text) else encode_public(raw)
@@ -821,6 +881,7 @@ class KeyStore:
     _FORGED = ("This key encrypts to the same key as “{}” but has different signing keys, so it was not made "
                "by the same identity. It was not saved.")
 
+    @_transaction
     def update_contact_key(self, contact: Contact, public_text: str) -> Contact:
         """Give a contact saved without signing keys its full locksmith3 key. Only the same
         encryption key is accepted. Nothing shows the signing keys belong to the same person (anyone
@@ -838,10 +899,12 @@ class KeyStore:
         self.save()
         return contact
 
+    @_transaction
     def remove_identity(self, ident: Identity):
         self.identities.remove(ident)
         self.save()
 
+    @_transaction
     def remove_contact(self, contact: Contact):
         self.contacts.remove(contact)
         self.save()
@@ -850,6 +913,7 @@ class KeyStore:
         """Write a portable backup. TPM-sealed keys are unsealed first, since a sealed
         key cannot be opened on any other machine."""
         data = asdict(ident)
+        data.pop("pair_checked")
         data.pop("verify")   # derived from the private key; not part of the backup format
         if ident.is_sealed:
             inner = ident.unsealed()
@@ -857,9 +921,11 @@ class KeyStore:
                         sealed_locked=False)
         write_secret_file(Path(path), json.dumps({"locksmith-identity": 1, **data}, indent=2))
 
-    def import_identity(self, path: Path) -> Identity:
+    @_transaction
+    def import_identity(self, path: Path, passphrase: str | None = None) -> Identity:
+        from .tools import read_text
         try:
-            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            data = json.loads(read_text(Path(path), 64 << 10, "an identity backup"))
             if data.pop("locksmith-identity") != 1:
                 raise ValueError
             ident = _from_dict(Identity, data)
@@ -871,13 +937,13 @@ class KeyStore:
                 RecursionError) as e:
             raise LocksmithError("That is not a valid Locksmith identity backup.") from e
         ident.verify = None   # never taken from the file: derived when the key is first unlocked
-        if ident.private:
-            ident.private_raw()  # raises if the pair does not match
-        # Protected keys are checked against their public key when first unlocked.
+        ident.pair_checked = False
+        ident.private_raw(passphrase)  # no recipient or trust entry until ownership is proven
         if any(i.public == ident.public for i in self.identities):
             raise LocksmithError("That identity is already imported.")
         return self._add(ident)
 
+    @_transaction
     def restore(self, name: str, raw: bytes, passphrase: str | None = None) -> Identity:
         """Add an identity rebuilt from a raw private key (backup words or shares)."""
         try:

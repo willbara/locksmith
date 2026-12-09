@@ -55,7 +55,7 @@ def run() -> int:
             opts = EncryptOptions(password="pw", chunk_size=64 << 10, **{"kdf": "pbkdf2-sha512",
                                                                        "preset": "fast", **kw})
             out = tmp / "out" / os.urandom(4).hex()
-            enc = engine.encrypt_paths([src], out, opts, verify=True)
+            enc = engine.encrypt_paths([src], out, opts, verify=True, require_directory_sync=False)
             res = engine.decrypt_path(enc, out / "dec", DecryptKeys(password="pw"))
             assert res.path.read_bytes() == data, "decrypted data differs"
         return go
@@ -167,11 +167,10 @@ def run() -> int:
         damaged = bytearray(data)
         damaged[100:5000] = bytes(4900)
         src.write_bytes(bytes(damaged))
-        parity.repair(src)
-        assert src.read_bytes() == data, "recovery data did not repair the file"
+        repaired = parity.repair(src).repaired
+        assert repaired.read_bytes() == data and src.read_bytes() == damaged, "recovery copy failed"
         lpar.unlink()
-        for leftover in tmp.glob("sample.bin.damaged*"):
-            leftover.unlink()
+        repaired.unlink()
 
     check("recovery data", recovery)
 

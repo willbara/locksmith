@@ -48,9 +48,9 @@ def test_scattered_damage_up_to_m_blocks_per_stripe(tmp_path, level):
         bad += rng.sample(members, min(lay.m, len(members)))
     f.write_bytes(_damage_blocks(original, lay, bad))
     r = parity.repair(f)
-    assert sorted(r.damaged) == sorted(bad) and r.repaired == f
-    assert f.read_bytes() == original
-    assert r.kept.name == "archive.locked.damaged" and r.kept.read_bytes() != original
+    assert sorted(r.damaged) == sorted(bad) and r.kept == f
+    assert r.repaired.read_bytes() == original
+    assert r.repaired != f and f.read_bytes() != original
 
 
 def test_a_burst_of_the_redundancy_size_is_repaired(tmp_path):
@@ -62,8 +62,8 @@ def test_a_burst_of_the_redundancy_size_is_repaired(tmp_path):
     data = bytearray(original)
     data[500_000:500_000 + burst] = bytes(burst)
     f.write_bytes(bytes(data))
-    parity.repair(f)
-    assert f.read_bytes() == original
+    assert parity.repair(f).repaired.read_bytes() == original
+    assert f.read_bytes() == data
 
 
 def test_too_much_damage_changes_nothing(tmp_path):
@@ -83,14 +83,14 @@ def test_truncated_and_extended_files(tmp_path):
     f, _, original = _make(tmp_path, 300_000, "10", seed=5)
     f.write_bytes(original[:-5000])
     assert not parity.check(f).size_matches
-    parity.repair(f)
-    assert f.read_bytes() == original
-    (tmp_path / "archive.locked.damaged").unlink()
+    assert parity.repair(f).repaired.read_bytes() == original
+    assert f.read_bytes() == original[:-5000]
     f.write_bytes(original + b"appended")
     r = parity.check(f)
     assert not r.intact and r.damaged == [] and r.repairable
-    parity.repair(f)
-    assert f.read_bytes() == original
+    assert r.old_size - r.new_size == len(b'appended')
+    assert parity.repair(f, expected=r).repaired.read_bytes() == original
+    assert f.read_bytes() == original + b'appended'
 
 
 def test_damaged_recovery_data(tmp_path):
@@ -102,8 +102,7 @@ def test_damaged_recovery_data(tmp_path):
     lpar.write_bytes(bytes(side))
     lay = parity.read_recovery(lpar).lay
     f.write_bytes(_damage_blocks(original, lay, [0, lay.stripes + 1]))
-    parity.repair(f)
-    assert f.read_bytes() == original
+    assert parity.repair(f).repaired.read_bytes() == original
     side[-30] ^= 1                       # both copies: nothing can be trusted
     lpar.write_bytes(bytes(side))
     with pytest.raises(LocksmithError, match="damaged beyond use"):
@@ -145,8 +144,8 @@ def test_recovery_vector_matches_the_specification(tmp_path):
     for b in (0, 5, 9, 12):   # four blocks of the one stripe
         damaged[b * 4096] ^= 0x55
     (tmp_path / "sample.bin").write_bytes(bytes(damaged))
-    parity.repair(tmp_path / "sample.bin")
-    assert (tmp_path / "sample.bin").read_bytes() == data
+    repaired = parity.repair(tmp_path / "sample.bin").repaired
+    assert repaired.read_bytes() == data and (tmp_path / 'sample.bin').read_bytes() == damaged
 
 
 def test_recovery_from_spec_matches_written_parity(tmp_path):
@@ -172,8 +171,27 @@ def test_changing_who_can_open_a_file_rebuilds_its_recovery_data(tmp_path):
     assert parity.check(enc).intact
     lay = parity.read_recovery(enc.with_name(enc.name + ".lpar")).lay
     assert (lay.k, lay.m) == parity.LEVELS["10"]   # the same level as before
+    assert sorted(p.name for p in enc.parent.iterdir()) == [enc.name, enc.name + ".lpar"]   # no old copy kept
     with pytest.raises(WrongKeyError):
         engine.decrypt_path(enc, tmp_path / "out", DecryptKeys(password="leaked"))
+
+
+def test_old_recovery_data_is_removed_when_it_cannot_be_rebuilt(tmp_path, monkeypatch):
+    from locksmith.core import engine
+    from locksmith.core.engine import AccessChange, DecryptKeys, EncryptOptions
+    fast = dict(kdf="pbkdf2-sha512", preset="fast")
+    src = tmp_path / "a.bin"
+    src.write_bytes(os.urandom(50_000))
+    enc = engine.encrypt_paths([src], tmp_path / "o", EncryptOptions(password="leaked", **fast))
+    parity.create(enc, "10")
+
+    def full_disk(*_a, **_k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(parity, "create", full_disk)
+    with pytest.raises(LocksmithError, match="old recovery data was removed"):
+        engine.change_access(enc, DecryptKeys(password="leaked"),
+                             AccessChange(set_password=True, password="new", **fast))
+    assert sorted(p.name for p in enc.parent.iterdir()) == [enc.name]
 
 
 def test_cut_off_recovery_data_is_refused_cleanly(tmp_path):

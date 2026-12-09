@@ -24,6 +24,7 @@ import io
 import os
 import re
 import secrets
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -244,6 +245,7 @@ class Keys:
     identities: list[bytes] = field(default_factory=list)   # Locksmith raw private keys (32 or 96 bytes)
     ssh: list[sshkeys.SshIdentity] = field(default_factory=list)
     passphrase: str | None = None
+    approved_kdf: tuple = ()
 
 
 # ── X-Wing and HPKE (for mlkem768x25519) ─────────────────────────────────────
@@ -427,6 +429,8 @@ def unwrap(stanzas: list[Stanza], keys: Keys) -> bytes:
             if work > MAX_WORK_FACTOR:
                 raise AgeHeaderError(f"This age file's passphrase takes 2^{work} scrypt work, more than the "
                                      f"2^{MAX_WORK_FACTOR} Locksmith allows.")
+            from . import kdf
+            kdf.check_budget(AgeInfo([], work).password_slots, keys.approved_kdf)
             _body32(st)
             fk = _aead_unwrap(_scrypt_key(keys.passphrase, salt, work), st.body)
             if fk is not None:
@@ -639,24 +643,53 @@ def is_armored(head: bytes) -> bool:
 def dearmor(data: bytes) -> bytes:
     """Strict PEM (RFC 7468 §3, figure 3) as age writes it: only whitespace around the block,
     LF or CRLF line ends, 64-column lines and canonical padded base64."""
+    out = io.BytesIO()
+    _decode_armor(io.BytesIO(data), out)
+    return out.getvalue()
+
+
+def _decode_armor(src: BinaryIO, out: BinaryIO):
     bad = AgeArmorError("The age armor is damaged or not in the strict form age writes.")
-    if len(data) > MAX_ARMOR:
-        raise LocksmithError(f"Armored age files over {MAX_ARMOR >> 20} MiB are not supported.")
-    text = data.strip(b" \t\r\n")
-    lines = text.split(b"\n")
-    lines = [line[:-1] if line.endswith(b"\r") else line for line in lines]
-    if len(lines) < 2 or lines[0] != ARMOR_BEGIN.encode() or lines[-1] != ARMOR_END.encode():
+    ws = b' \t\r\n'
+    remaining = MAX_ARMOR
+
+    def account(data):
+        nonlocal remaining
+        remaining -= len(data)
+        if remaining < 0:
+            raise LocksmithError(f"Armored age files over {MAX_ARMOR >> 20} MiB are not supported.")
+        return data
+
+    # Discard leading whitespace in bounded pieces. Internal lines are small.
+    while block := src.read(min(64 << 10, remaining + 1)):
+        rest = block.lstrip(ws)
+        if rest:
+            src.seek(-len(rest), os.SEEK_CUR)
+            account(block[:len(block) - len(rest)])
+            break
+        account(block)
+    if account(src.readline(67)).removesuffix(b'\n').removesuffix(b'\r') != ARMOR_BEGIN.encode():
         raise bad
-    body = lines[1:-1]
-    if any(len(line) != 64 for line in body[:-1]) or (body and not 0 < len(body[-1]) <= 64):
-        raise bad
-    joined = b"".join(body)
-    if not re.fullmatch(rb"[A-Za-z0-9+/]*={0,2}", joined) or len(joined) % 4:
-        raise bad
-    blob = base64.b64decode(joined)
-    if base64.b64encode(blob) != joined:
-        raise bad
-    return blob
+    final = False
+    while line := account(src.readline(67)):
+        tail = line.rstrip(ws)
+        if tail == ARMOR_END.encode():
+            while block := account(src.read(min(64 << 10, remaining + 1))):
+                if block.strip(ws):
+                    raise bad
+            return
+        line = line.removesuffix(b'\n').removesuffix(b'\r')
+        if final or not 0 < len(line) <= 64:
+            raise bad
+        try:
+            block = base64.b64decode(line, validate=True)
+        except ValueError:
+            raise bad from None
+        if base64.b64encode(block) != line:
+            raise bad
+        out.write(block)
+        final = len(line) < 64 or line.endswith(b"=")
+    raise bad
 
 
 def is_age(head: bytes) -> bool:
@@ -665,13 +698,29 @@ def is_age(head: bytes) -> bool:
 
 
 def open_source(path: Path) -> BinaryIO:
-    with open(path, "rb") as f:
-        head = f.read(64)
-    if is_armored(head):
-        if Path(path).stat().st_size > MAX_ARMOR:
-            raise LocksmithError(f"Armored age files over {MAX_ARMOR >> 20} MiB are not supported.")
-        return io.BytesIO(dearmor(Path(path).read_bytes()))
-    return open(path, "rb")
+    from .tools import open_regular
+    src = open_regular(path)
+    try:
+        head = src.read(64)
+        src.seek(0)
+        if is_armored(head):
+            if os.fstat(src.fileno()).st_size > MAX_ARMOR:
+                raise LocksmithError(f"Armored age files over {MAX_ARMOR >> 20} MiB are not supported.")
+            # Decrypted callers need a seekable source. Spool only ciphertext, and
+            # only for large files, rather than allocating the full armored input.
+            out = tempfile.SpooledTemporaryFile(max_size=2 << 20)
+            try:
+                _decode_armor(src, out)
+                out.seek(0)
+                src.close()
+                return out
+            except BaseException:
+                out.close()
+                raise
+        return src
+    except BaseException:
+        src.close()
+        raise
 
 
 @dataclass
@@ -720,13 +769,14 @@ def encrypt_paths(paths: list[Path], out_dir: Path | None, recipients: list[Reci
                   armored: bool = False, bundle_name: str | None = None, progress=None,
                   cancel: threading.Event | None = None, verify: bool = False,
                   work_factor: int = DEFAULT_WORK_FACTOR, strip: bool = False, hide_name: bool = False,
-                  stats: dict | None = None) -> Path:
+                  stats: dict | None = None, *, require_directory_sync: bool | None = None) -> Path:
     """Write one ``.age`` file: a file as it is, a folder or several items as a tar archive
     (``name.tar.age``). With ``verify``, the written file is read back and decrypted with its
     file key before it is moved into place, as callers that shred the originals need.
     ``strip`` removes image metadata as for Locksmith files (counts go to ``stats``);
     ``hide_name`` gives the output a random name (age stores no name inside)."""
-    from . import engine, metadata, osutil
+    from . import engine, metadata, osutil, sharecopy
+    receipt = sharecopy.Receipt()
     stats = stats if stats is not None else {}
     paths, out_dir = engine.check_sources(paths, out_dir)
     if len(paths) == 1 and paths[0].is_file():
@@ -749,7 +799,7 @@ def encrypt_paths(paths: list[Path], out_dir: Path | None, recipients: list[Reci
     out_dir.mkdir(parents=True, exist_ok=True)
     if hide_name:
         name = secrets.token_hex(8)
-    target = engine.unique_path(out_dir / (name + EXTENSION))   # armored files are .age too, as age names them
+    target = out_dir / (name + EXTENSION)   # armored files are .age too, as age names them
     tmp = osutil.temp_path(out_dir)
 
     def report(frac, stage):
@@ -758,14 +808,22 @@ def encrypt_paths(paths: list[Path], out_dir: Path | None, recipients: list[Reci
     try:
         with opener() as src:
             if armored:
-                buf = io.BytesIO()
+                class LimitedBuffer(io.BytesIO):
+                    def write(self, data):
+                        if self.tell() + len(data) > engine.MAX_ARMOR_INPUT + (1 << 20):
+                            raise engine.armor_too_large()
+                        return super().write(data)
+
+                buf = LimitedBuffer()
                 file_key = encrypt_stream(src, buf, recipients, passphrase, work_factor, cancel, report, total)
                 if buf.tell() > engine.MAX_ARMOR_INPUT + (1 << 20):
                     raise engine.armor_too_large()
-                engine.write_private(tmp, armor(buf.getvalue()).encode())
+                data = armor(buf.getvalue()).encode()
+                receipt.update(data)
+                engine.write_private(tmp, data)
             else:
                 with engine.create_private(tmp) as out:
-                    file_key = encrypt_stream(src, out, recipients, passphrase, work_factor, cancel, report, total)
+                    file_key = encrypt_stream(src, receipt.writer(out), recipients, passphrase, work_factor, cancel, report, total)
                     out.flush()
                     os.fsync(out.fileno())
         if verify:
@@ -774,13 +832,15 @@ def encrypt_paths(paths: list[Path], out_dir: Path | None, recipients: list[Reci
                 header = read_header(f)
                 if not hmac.compare_digest(_mac(file_key, header.signed), header.mac):
                     raise LocksmithError("Verification failed: the header on disk does not match.")
-                decrypt_payload(f, engine._NullWriter(), file_key, cancel)
-        os.replace(tmp, target)
-        engine.fsync_dir(out_dir)
-        os.chmod(target, 0o644)   # ciphertext is safe to share
+                key = unwrap(header.stanzas, Keys(passphrase=passphrase)) if passphrase else file_key
+                decrypt_payload(f, engine._NullWriter(), key, cancel)
+        target = engine.publish_new(tmp, target)
+        if not engine.fsync_dir(out_dir) and (verify if require_directory_sync is None else require_directory_sync):
+            raise LocksmithError("Output created but directory sync was not confirmed. Keep the originals.")
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+    receipt.remember(target)
     return target
 
 
@@ -817,8 +877,7 @@ def decrypt_path(path: Path, out_dir: Path | None, keys: Keys, progress=None,
                     decrypt_stream(f, out, keys, cancel, report, total, space=space)
                     out.flush()
                     os.fsync(out.fileno())
-            target = engine.unique_path(out_dir / target_name)
-            os.replace(tmp, target)
+            target = engine.publish_new(tmp, out_dir / target_name)
         except BaseException:
             scratch.discard(tmp)   # partly decrypted plaintext: shredded
             raise
@@ -870,13 +929,13 @@ def decrypt_pasted(blob: bytes, out_dir: Path, keys: Keys, max_output: int):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp = osutil.temp_path(out_dir)
-    try:
-        engine.write_private(tmp, data)
-        target = engine.unique_path(out_dir / "decrypted")
-        os.replace(tmp, target)
-    except BaseException:
-        scratch.discard(tmp)
-        raise
+    with scratch.tracked(tmp):
+        try:
+            engine.write_private(tmp, data)
+            target = engine.publish_new(tmp, out_dir / "decrypted")
+        except BaseException:
+            scratch.discard(tmp)
+            raise
     complete = osutil.fsync_dir(out_dir)
     osutil.mark_untrusted(target)
     return engine.DecryptResult(target, {"name": target.name, "kind": "file", "format": "age"}, complete=complete)

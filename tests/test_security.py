@@ -300,7 +300,7 @@ def test_decrypt_complete_only_when_restored_and_flushed(tmp_path, monkeypatch, 
     (src / "b.txt").write_text("b", encoding="utf-8")
     paths = {"file": [src / "b.txt"], "dir": [src / "folder"], "bundle": [src / "folder", src / "b.txt"]}[kind]
     enc = engine.encrypt_paths(paths, tmp_path / "enc", EncryptOptions(password="pw", **FAST))
-    assert engine.decrypt_path(enc, tmp_path / "ok", PW).complete
+    assert engine.decrypt_path(enc, tmp_path / "ok", PW).complete is (not osutil.IS_WINDOWS)
     monkeypatch.setattr(engine, "fsync_dir", lambda p: False)
     assert not engine.decrypt_path(enc, tmp_path / "no-dir-sync", PW).complete
     if kind != "file":
@@ -316,7 +316,7 @@ def test_extracted_files_and_folders_are_flushed(tmp_path, monkeypatch):
     archive = _tar(tmp_path, [("d", None), ("d/x.txt", b"x"), ("d/e", None), ("d/e/y.txt", b"y")])
     out = tmp_path / "out"
     ext = engine.extract_archive(archive, out)
-    assert ext.flushed and not ext.skipped and not ext.renamed
+    assert ext.flushed is (not osutil.IS_WINDOWS) and not ext.skipped and not ext.renamed
     expected = [out, out / "d", out / "d" / "x.txt", out / "d" / "e", out / "d" / "e" / "y.txt"]
     if osutil.IS_WINDOWS:  # folders can't be fsynced there
         expected = [p for p in expected if p.is_file()]
@@ -835,7 +835,10 @@ def test_output_folder_synced_before_returning(tmp_path, monkeypatch, kind):
     assert synced == [tmp_path / "enc"]
     synced.clear()
     res = engine.decrypt_path(enc, tmp_path / "dec", PW)
-    assert synced == [tmp_path / "dec"] and res.path.parent == tmp_path / "dec"
+    dec = tmp_path / "dec"
+    # An extracted folder is also synced in staging before it is renamed into place.
+    assert synced[-1] == dec and res.path.parent == dec
+    assert all(p == dec or dec in p.parents for p in synced)
 
 
 def test_password_generator_properties():
@@ -1262,7 +1265,7 @@ def test_pasted_files_and_folders_are_written_like_decrypted_files(tmp_path, mon
     out = tmp_path / "not" / "there yet"
     res = engine.decrypt_pasted(_pasted(tmp_path, src), out, PW)
     assert res.path == out / "proj" and (out / "proj" / "sub" / "run.exe").read_bytes() == b"MZ"
-    assert res.complete and marked == [res.path]
+    assert res.complete is (not osutil.IS_WINDOWS) and marked == [res.path]
     from_file = engine.decrypt_path(next((tmp_path / "enc").iterdir()), tmp_path / "from-file", PW)
     assert sorted(p.relative_to(from_file.path) for p in from_file.path.rglob("*")) == \
         sorted(p.relative_to(res.path) for p in res.path.rglob("*"))
@@ -1405,7 +1408,7 @@ def test_decrypt_journals_its_temporary_files(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "extract_archive",
                         lambda a, d, **kw: (seen.append(json.loads(journal.read_text(encoding="utf-8"))), real(a, d, **kw))[1])
     engine.decrypt_path(locked, tmp_path / "dec", PW)
-    assert [Path(p).name for p in seen[0]][0].endswith(".part") and len(seen[0]) == 2
+    assert [Path(entry[0]).name for entry in seen[0]][0].endswith(".part") and len(seen[0]) == 2
     assert not journal.exists()  # everything was cleaned up, so nothing is listed
 
 
@@ -2039,7 +2042,9 @@ def test_join_rebuilds_only_encrypted_files_and_keeps_their_mark(tmp_path, monke
     enc.write_bytes(b"LOCKED\x00\x02" + os.urandom(2500))
     parts = tools.split_file(enc, 1000)
     joined = tools.join_parts(parts, tmp_path / "parts")
-    assert joined.read_bytes() == enc.read_bytes() and written[joined] == mark   # from the one marked part
+    assert joined.read_bytes() == enc.read_bytes()
+    [(marked_temp, inherited)] = written.items()
+    assert inherited == mark and marked_temp.parent == joined.parent and not marked_temp.exists()
     marked.add(enc)
     for p in parts:
         p.unlink()
@@ -2086,17 +2091,19 @@ def test_repair_keeps_encrypted_files_encrypted_and_marked(tmp_path, monkeypatch
         parity.repair(enc, lpar)
     assert enc.read_bytes() == good and not list(tmp_path.glob("**/*.damaged"))
 
+    lpar.unlink()  # explicitly retire this deliberately mismatched recovery file
     parity.create(enc, "20", out=lpar)
     damaged = bytearray(good)
     damaged[100:200] = bytes(100)
     enc.write_bytes(bytes(damaged))
     written = {}
-    monkeypatch.setattr(osutil, "zone_mark", lambda p: b"mark" if Path(p).name.endswith(".damaged") else None)
+    monkeypatch.setattr(osutil, "zone_mark", lambda p: b"mark" if Path(p) == enc else None)
     monkeypatch.setattr(osutil, "_write_zone_mark", lambda t, m: written.update({Path(t): m}))
     rep = parity.check(enc, lpar)
     assert rep.repairable and rep.sha256 == hashlib.sha256(good).hexdigest() and 0 < rep.rebuilt_fraction < 0.2
-    parity.repair(enc, lpar)
-    assert enc.read_bytes() == good and written == {enc: b"mark"}
+    fixed = parity.repair(enc, lpar, expected=rep).repaired
+    assert fixed.read_bytes() == good and enc.read_bytes() == damaged
+    assert list(written.values()) == [b"mark"]  # set on the temporary before publication
 
 
 def test_passphrases_can_be_added_changed_and_removed(tmp_path):
@@ -2418,11 +2425,11 @@ def test_recovery_data_is_no_more_readable_than_its_file(tmp_path):
     shared = tmp_path / "x.locked"
     shared.write_bytes(b"LOCKED\x00\x02" + os.urandom(5000))
     os.chmod(shared, 0o644)
-    assert stat.S_IMODE(parity.create(shared).stat().st_mode) == 0o644
+    assert stat.S_IMODE(parity.create(shared).stat().st_mode) == 0o600
 
 
-def test_shredding_a_file_shreds_its_recovery_data(tmp_path, monkeypatch):
-    """B2: the sidecar of a shredded file goes with it (overwritten, not just deleted)."""
+def test_shredding_requires_explicit_selection_of_recovery_data(tmp_path, monkeypatch):
+    """No neighboring file is selected implicitly based on its name."""
     from locksmith.core import parity
     f = tmp_path / "diary.txt"
     f.write_bytes(b"secret " * 1000)
@@ -2432,14 +2439,16 @@ def test_shredding_a_file_shreds_its_recovery_data(tmp_path, monkeypatch):
     overwritten = []
     real = tools._shred
     monkeypatch.setattr(tools, "_shred", lambda p, *a: (overwritten.append(Path(p).name), real(p, *a))[1])
-    tools.shred(f, recovery_data=True)
-    assert not f.exists() and not side.exists() and overwritten == ["diary.txt", "diary.txt.lpar"]
-    tools.shred(keep, recovery_data=True)   # no sidecar: nothing else touched
+    tools.shred(f)
+    assert not f.exists() and side.exists() and overwritten == ['diary.txt']
+    tools.shred(side)
+    assert not side.exists() and overwritten == ['diary.txt', 'diary.txt.lpar']
+    tools.shred(keep)
     assert overwritten[-1] == "other.txt"
     g = tmp_path / "g.txt"
     g.write_bytes(b"y")
     side = parity.create(g)
-    tools.shred(g)   # without the flag (temporary plaintext, for one), only the file
+    tools.shred(g)   # only the explicitly named file
     assert side.exists()
 
 
@@ -2533,9 +2542,9 @@ def test_names_that_are_not_utf8_can_be_decrypted(tmp_path, folder):
     except OSError:
         pytest.skip("this file system only takes UTF-8 names")
     enc = engine.encrypt_paths([Path(os.fsdecode(src))], tmp_path / "enc", EncryptOptions(password="pw", **FAST),
-                               verify=True)
+                               verify=True, require_directory_sync=False)
     res = engine.decrypt_path(enc, tmp_path / "dec", DecryptKeys(password="pw"))
-    assert res.complete and res.path.name == "caf.txt"
+    assert res.complete is (not osutil.IS_WINDOWS) and res.path.name == "caf.txt"
     assert (res.path / "inside.txt" if folder else res.path).read_bytes() == b"latin-1 name"
     assert engine.safe_name("a\ud800b.txt") == "ab.txt"   # any lone surrogate, as a crafted file could hold
 

@@ -90,6 +90,39 @@ def beyond_presets(kdf: str, params: dict) -> bool:
                for k in presets["paranoid"])
 
 
+def profile(slots):
+    return tuple((s['kdf'], tuple(sorted(s['params'].items())), bool(s.get('keyfile'))) for s in slots)
+
+
+MAX_PASSWORD_ATTEMPTS = 4
+
+
+def costly(slots):
+    # The reader tries only one keyfile class and at most four slots in order.
+    return any(_costly([s for s in slots if bool(s.get('keyfile')) == needs_keyfile][:MAX_PASSWORD_ATTEMPTS])
+               for needs_keyfile in (False, True))
+
+
+def _costly(candidates):
+    work = 0.0
+    for s in candidates:
+        name, p = s['kdf'], s['params']
+        if beyond_presets(name, p):
+            return True
+        maximum = _PARAMS[name]['paranoid']
+        factors = {'argon2id': ('m', 't'), 'scrypt': ('n', 'r', 'p'), 'pbkdf2-sha512': ('i',)}[name]
+        fraction = 1.0
+        for factor in factors:
+            fraction *= p[factor] / maximum[factor]
+        work += fraction
+    return work > 1.0
+
+
+def check_budget(slots, approved):
+    if costly(slots) and profile(slots) != approved:
+        raise CorruptedError('Password derivation exceeds the default budget. Inspect the current file and confirm its cost.')
+
+
 def describe(kdf: str, params: dict) -> str:
     if kdf == "argon2id":
         return f"Argon2id · {params['m'] // MiB_IN_KiB} MiB · {params['t']} passes · {params['p']} lanes"
@@ -102,7 +135,7 @@ def describe(kdf: str, params: dict) -> str:
 def validate(kdf: str, params: dict) -> None:
     if not isinstance(params, dict):
         raise CorruptedError("Key derivation parameters are malformed.")
-    limits = _LIMITS.get(kdf)
+    limits = _LIMITS.get(kdf) if isinstance(kdf, str) else None
     if limits is None:
         raise CorruptedError(f"Unknown key derivation function: {kdf}")
     for key, limit in limits.items():

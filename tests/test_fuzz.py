@@ -352,7 +352,7 @@ def test_fuzz_icc_profile():
                                                                                              len(tag))
     seed = bytearray(header + table + tag)
     seed[:4] = struct.pack(">I", len(seed))
-    assert metadata.scrub_icc(bytes(seed)) is not None
+    assert metadata.scrub_icc(bytes(seed)) is None  # only text/device tags, no numeric transforms
 
     def run(data):
         out = metadata.scrub_icc(data)

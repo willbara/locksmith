@@ -34,6 +34,7 @@ import hmac
 import io
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -116,7 +117,7 @@ MAX_HEADER = 1 << 20
 MIN_CHUNK = 1 << 10
 MAX_CHUNK = 64 << 20
 MAX_SLOTS = 64
-MAX_PASSWORD_ATTEMPTS = 4   # KDF runs per file; each may cost seconds and GiBs
+MAX_PASSWORD_ATTEMPTS = kdfmod.MAX_PASSWORD_ATTEMPTS
 MIN_KEYFILE_ONLY = 32       # bytes a keyfile needs when it is the only secret
 MAX_FRAMES = 1 << 32        # the frame counter is 32 bits
 # ASCII armor is built and parsed in memory (peak about 4x the size), so it is
@@ -186,6 +187,7 @@ class DecryptKeys:
     # locksmith3 keys the reader trusts (their own, and contacts whose fingerprint they checked). On Windows, a
     # file signed by one of them gets no Mark of the Web it didn't arrive with (osutil.mark_output).
     trusted: list[bytes] = field(default_factory=list)
+    approved_kdf: tuple = ()
 
 
 @dataclass
@@ -294,6 +296,18 @@ def unique_path(path: Path) -> Path:
         if not os.path.lexists(candidate):
             return candidate
         n += 1
+
+
+def publish_new(src: Path, wanted: Path) -> Path:
+    """Same-directory publication, never replacing an intervening file or directory."""
+    from .osutil import rename_new
+    while True:
+        target = unique_path(wanted)
+        try:
+            rename_new(src, target)
+        except FileExistsError:
+            continue
+        return target
 
 
 def _read_full(f: BinaryIO, n: int) -> bytes:
@@ -883,6 +897,7 @@ def _unlock(header: dict, raw: bytes, keys: DecryptKeys, chk: _Checker, fmt: For
             break
 
     if dek is None and (keys.password or keys.keyfile):
+        kdfmod.check_budget(_info_from_header(header, raw, fmt).password_slots, keys.approved_kdf)
         kf_hash = hash_keyfile(keys.keyfile) if keys.keyfile else None
         candidates = [s for s in header["slots"]
                       if s["t"] == "pw" and bool(s.get("kf")) == bool(kf_hash)]
@@ -1065,9 +1080,13 @@ def _encrypt_stream(src: BinaryIO, total: int, out: BinaryIO, head: _Written,
     total_len = payload + len(pending)
     pad = pad_target(total_len, opts.padding) - total_len
     frame_cap = chunk + FRAME_HDR.size
-    tail = [pending + bytes(min(pad, max(0, frame_cap - len(pending))))]
-    pad -= len(tail[0]) - len(pending)
+    added = min(pad, max(0, frame_cap - len(pending)))
+    tail = [pending + bytes(added)]
+    pad -= added
     while pad > 0:
+        chk.check()
+        write(seal((index, tail.pop(), False)))
+        index += 1
         take = min(pad, frame_cap - FRAME_HDR.size)
         tail.append(FRAME_HDR.pack(KIND_PAD, 0) + bytes(take))
         pad -= take
@@ -1216,6 +1235,35 @@ def _without_owner(info: tarfile.TarInfo) -> tarfile.TarInfo:
     return info
 
 
+# What one folder archive may hold. Extraction keeps some bookkeeping per member, so a crafted archive is
+# refused before it can exhaust memory. The writer counts with the same limits (and a cost that covers the
+# PAX records tarfile adds), so every archive Locksmith writes can be read back; they are far beyond any
+# real folder, so archives written before they existed open too.
+MAX_ARCHIVE_MEMBERS = 1_000_000
+MAX_ARCHIVE_DEPTH = 1024
+MAX_ARCHIVE_NAMES = 256 << 20   # names, link targets and PAX records of all members together
+
+
+def _archive_cost(info: tarfile.TarInfo) -> int:
+    """At least what extraction charges a member to MAX_ARCHIVE_NAMES: its names and PAX records."""
+    size = sum(len(n.encode(errors="surrogateescape")) for n in (info.name, info.linkname))   # names need not be UTF-8
+    return 2 * size + 64
+
+
+class _ArchiveBudget:
+    def __init__(self):
+        self.members = self.names = 0
+
+    def add(self, info: tarfile.TarInfo) -> tarfile.TarInfo:
+        self.members += 1
+        self.names += _archive_cost(info)
+        if (self.members > MAX_ARCHIVE_MEMBERS or self.names > MAX_ARCHIVE_NAMES
+                or info.name.count("/") > MAX_ARCHIVE_DEPTH):
+            raise LocksmithError(f"This holds more than {MAX_ARCHIVE_MEMBERS:,} items, or folders nested too "
+                                 "deeply, for one encrypted file. Encrypt it in parts.")
+        return info
+
+
 class _TarStream(io.RawIOBase):
     """Streams a tar archive of the given paths without a temp file."""
 
@@ -1227,6 +1275,7 @@ class _TarStream(io.RawIOBase):
         self._r = os.fdopen(rfd, "rb")
         self._w = os.fdopen(wfd, "wb")
         self._error: BaseException | None = None
+        self._budget = _ArchiveBudget()
         self._thread = threading.Thread(target=self._run, args=(items,), daemon=True)
         self._thread.start()
 
@@ -1237,7 +1286,7 @@ class _TarStream(io.RawIOBase):
                     if self._strip:
                         self._add_stripped(tar, Path(path), arcname)
                     else:
-                        tar.add(str(path), arcname=arcname, filter=_without_owner)
+                        tar.add(str(path), arcname=arcname, filter=lambda i: self._budget.add(_without_owner(i)))
         except BrokenPipeError:
             pass
         except BaseException as e:  # surfaced to the reader
@@ -1257,6 +1306,7 @@ class _TarStream(io.RawIOBase):
         info.uid = info.gid = 0
         info.uname = info.gname = ""
         info.mtime = int(time.time())
+        self._budget.add(info)
         if info.isreg():
             plan = metadata.plan_for(path)
             metadata.tally(self._stats, plan)
@@ -1360,17 +1410,20 @@ def armor_too_large() -> LocksmithError:
 def encrypt_paths(paths: list[Path], out_dir: Path | None, opts: EncryptOptions,
                   bundle_name: str | None = None, progress: Progress | None = None,
                   cancel: threading.Event | None = None, verify: bool = False,
-                  stats: dict | None = None) -> Path:
+                  stats: dict | None = None, *, require_directory_sync: bool | None = None) -> Path:
     """Encrypt one file, one folder, or several items bundled as one archive.
 
     With ``verify``, the written file is read back and every chunk is
     authenticated and decoded before it is moved into place. Callers that will
-    delete the originals afterwards must pass ``verify=True``.
+    delete the originals afterwards must pass ``verify=True`` and require directory sync.
+    Readback-only callers which always keep originals may opt out of the sync guarantee.
 
     With ``opts.strip_metadata``, ``stats`` (if given) receives counts of images
     "stripped" and files left "unchanged" because their format is not supported, and of images
     that lost data stored after the image itself ("trailing", see ``metadata.tally``).
     """
+    from . import sharecopy
+    receipt = sharecopy.Receipt()
     stats = stats if stats is not None else {}
     chk = _Checker(cancel, progress)
     validate_options(opts)
@@ -1409,7 +1462,7 @@ def encrypt_paths(paths: list[Path], out_dir: Path | None, opts: EncryptOptions,
     meta = {"name": name, "kind": kind, "comp": codec_id, **_created(opts, now), **meta_extra, **_option_meta(opts)}
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    target = unique_path(out_dir / _output_name(opts, name))
+    target = out_dir / _output_name(opts, name)
     tmp = temp_path(out_dir)
 
     head = _build_header(opts, meta, chk)
@@ -1418,21 +1471,24 @@ def encrypt_paths(paths: list[Path], out_dir: Path | None, opts: EncryptOptions,
             if opts.armor:
                 buf = io.BytesIO()
                 _encrypt_stream(src, total, buf, head, opts, codec_id, chk, max_input=MAX_ARMOR_INPUT)
-                write_private(tmp, armor(buf.getvalue()).encode())
+                data = armor(buf.getvalue()).encode()
+                receipt.update(data)
+                write_private(tmp, data)
             else:
                 with create_private(tmp) as out:
-                    _encrypt_stream(src, total, out, head, opts, codec_id, chk)
+                    _encrypt_stream(src, total, receipt.writer(out), head, opts, codec_id, chk)
                     out.flush()
                     os.fsync(out.fileno())
         if verify:
             _verify_written(tmp, head, meta, opts, chk)
         chk.report(1.0, "Done")
-        os.replace(tmp, target)
-        fsync_dir(out_dir)  # callers may shred the originals as soon as this returns
-        os.chmod(target, 0o644)  # ciphertext is safe to share
+        target = publish_new(tmp, target)
+        if not fsync_dir(out_dir) and (verify if require_directory_sync is None else require_directory_sync):
+            raise LocksmithError("Output created but directory sync was not confirmed. Keep the originals.")
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+    receipt.remember(target)
     return target
 
 
@@ -1442,11 +1498,15 @@ def _verify_written(path: Path, head: _Written, meta: dict, opts: EncryptOptions
     with _open_source(path) as f:
         total = f.seek(0, os.SEEK_END)
         f.seek(0)
-        parsed, raw, _fmt = _read_header(f)
-        if raw != head.fixed:
+        if f.read(len(head.preamble)) != head.preamble:
             raise LocksmithError("Verification failed: the header on disk does not match.")
+        f.seek(0)
+        parsed, raw, fmt = _read_header(f)
         sub = _Checker(chk.cancel, lambda frac, _stage: chk.report(frac, "Verifying"))
-        digest, sig = _decrypt_stream(f, total, parsed, raw, head.keys, meta, _NullWriter(), opts.threads, sub)
+        keys = head.keys
+        if opts.password or opts.keyfile:
+            keys = _unlock(parsed, raw, DecryptKeys(opts.password, opts.keyfile), sub, fmt)
+        digest, sig = _decrypt_stream(f, total, parsed, raw, keys, _read_meta(parsed, keys), _NullWriter(), opts.threads, sub)
     if bool(sig) != (opts.signer is not None):
         raise LocksmithError("Verification failed: the signature is missing or unexpected.")
     if sig and signing.check_locked(sig, raw, digest, [signing.public_key(opts.signer)]).key is None:
@@ -1496,9 +1556,9 @@ def dearmor(text: str) -> bytes:
         raise LocksmithError(f"Armored text over {MAX_ARMOR_TEXT >> 20} MiB is not supported.")
     text = text.strip()
     start, end = text.find(ARMOR_BEGIN), text.find(ARMOR_END)
-    if start < 0 or end < start:
+    if start != 0 or end < start or end + len(ARMOR_END) != len(text):
         raise CorruptedError("No Locksmith message found in the text.")
-    body = "".join(text[start + len(ARMOR_BEGIN):end].split())
+    body = re.sub(r'\s+', '', text[start + len(ARMOR_BEGIN):end])
     try:
         return base64.b64decode(body, validate=True)
     except ValueError as e:
@@ -1512,11 +1572,23 @@ def is_armored(path: Path) -> bool:
 
 
 def _open_source(path: Path) -> BinaryIO:
-    if is_armored(path):
-        if path.stat().st_size > MAX_ARMOR_TEXT:
-            raise LocksmithError(f"Armored text files over {MAX_ARMOR_TEXT >> 20} MiB are not supported.")
-        return io.BytesIO(dearmor(path.read_text(encoding="utf-8", errors="replace")))
-    return open(path, "rb")
+    from .tools import open_regular
+    src = open_regular(path)
+    try:
+        head = src.read(64)
+        src.seek(0)
+        if head.lstrip().startswith(ARMOR_BEGIN.encode()):
+            if os.fstat(src.fileno()).st_size > MAX_ARMOR_TEXT:
+                raise LocksmithError('Armored file exceeds the supported size.')
+            data = src.read(MAX_ARMOR_TEXT + 1)
+            if len(data) > MAX_ARMOR_TEXT:
+                raise LocksmithError('Armored file exceeds the supported size.')
+            src.close()
+            return io.BytesIO(dearmor(data.decode('utf-8', errors='replace')))
+        return src
+    except BaseException:
+        src.close()
+        raise
 
 
 # ── decryption ───────────────────────────────────────────────────────────────
@@ -1592,40 +1664,63 @@ def _decrypt_into(f: BinaryIO, total: int, header: dict, raw: bytes, k: _Keys, m
             kind = meta.get("kind", "file")
             if kind in ("dir", "bundle"):
                 chk.report(None, "Extracting")
-                target = unique_path(out_dir / name)
-                if kind == "dir":
-                    staging = out_dir / f".locksmith-{secrets.token_hex(6)}"
-                    with scratch.tracked(staging):
-                        ext = extract_archive(tmp, staging, space=space, confine_to_top=True)
-                        # Unwrap the archive's top-level folder (stored under its original
-                        # name, which may differ from the safe one). Only a real folder: a
-                        # symlink moved out of staging would resolve against the output folder.
-                        try:
+                target = out_dir / name
+                staging = out_dir / f".locksmith-{secrets.token_hex(6)}"
+                with scratch.tracked(staging):
+                    ext = extract_archive(tmp, staging, space=space, confine_to_top=kind == "dir")
+                    try:
+                        inner = staging
+                        if kind == "dir":
                             inner = next((e for e in staging.iterdir() if safe_name(e.name) == name
-                                          and e.is_dir() and not e.is_symlink()), staging)
-                            os.replace(inner, target)
-                            # Anything stored beside the top-level folder is discarded: report it.
-                            if staging.exists():
-                                ext.skipped += sorted(e.name for e in staging.iterdir())
-                        except BaseException:
-                            scratch.discard(staging)   # plaintext: never left behind, unlisted
-                            raise
-                        shutil.rmtree(staging, ignore_errors=True)
-                else:
-                    ext = extract_archive(tmp, target, space=space)
+                                          and not e.is_symlink() and e.is_dir()), staging)
+                        # Validate in the actual publication root after every member exists.
+                        final_root = inner.resolve(strict=True)
+                        pruned = {inner}   # folders to sync so a removed link can't return after a crash
+                        for root, dirs, files in os.walk(inner, followlinks=False):
+                            for leaf in dirs + files:
+                                link = Path(root, leaf)
+                                if link.is_symlink():
+                                    # A path that leaves and re-enters the staging root could
+                                    # resolve differently after rename. Check each prefix.
+                                    prefix = link.parent
+                                    for part in Path(os.readlink(link)).parts:
+                                        prefix = prefix / part
+                                        try:
+                                            confined = prefix.resolve(strict=False).is_relative_to(final_root)
+                                        except (OSError, RuntimeError):
+                                            confined = False
+                                        if not confined:
+                                            link.unlink()
+                                            pruned.add(link.parent)
+                                            ext.skipped.append(link.relative_to(staging).as_posix())   # archive name
+                                            break
+                        if inner != staging:
+                            if os.name == 'nt':
+                                from .winprivate import protect_directory
+                                protect_directory(inner)
+                            else:
+                                os.chmod(inner, 0o700)
+                        for folder in pruned:
+                            ext.flushed = fsync_dir(folder) and ext.flushed
+                        target = publish_new(inner, target)
+                        if inner != staging:
+                            ext.skipped += sorted(e.name for e in staging.iterdir())
+                    finally:
+                        if staging.exists():
+                            scratch.discard(staging)
                 skipped = ext.skipped
                 complete = ext.flushed and not ext.skipped and not ext.renamed
                 tmp.unlink(missing_ok=True)
             else:
-                target = unique_path(out_dir / name)
-                os.replace(tmp, target)
+                target = out_dir / name
                 mtime = meta.get("mtime")
                 if isinstance(mtime, int) and not isinstance(mtime, bool):
                     try:
-                        os.utime(target, (time.time(), mtime))
+                        os.utime(tmp, (time.time(), mtime))
                     except (OverflowError, OSError, ValueError):
                         pass
-            # Callers may delete the source as soon as this returns.
+                target = publish_new(tmp, target)
+            # Complete is only true when both extraction and durability were confirmed.
             complete = fsync_dir(out_dir) and complete
         except BaseException:
             scratch.discard(tmp)   # plaintext, perhaps of a file whose signature failed: shredded
@@ -1657,7 +1752,8 @@ def safe_name(name) -> str:
     if not isinstance(name, str):
         return "decrypted"
     name = "".join(ch for ch in name if unicodedata.category(ch) not in ("Cc", "Cf", "Cs"))
-    name = os.path.basename(name.replace("\\", "/")).strip().lstrip(".").strip()
+    name = os.path.basename(name.replace("\\", "/")).strip()
+    name = re.sub(r"^[.\s]+", "", name)
     # 240 bytes leaves room for a " (n)" suffix within the usual 255-byte limit.
     name = name.encode()[:240].decode(errors="ignore")
     name = portable_name(name) if name not in ("", ".", "..") else "decrypted"
@@ -1717,8 +1813,15 @@ class _BoundedTarInfo(tarfile.TarInfo):
     without limit, so only a crafted archive has them."""
 
     def _proc_member(self, tar):
-        if self.type in _HEADER_TYPES and self.size > MAX_ARCHIVE_HEADER:
-            raise CorruptedError("The archive inside the file is damaged (an oversized header).")
+        tar._locksmith_headers = getattr(tar, '_locksmith_headers', 0) + 1
+        if tar._locksmith_headers > 2 * MAX_ARCHIVE_MEMBERS + 16:   # a member and its PAX header
+            raise CorruptedError('Too many archive headers.')
+        if self.type in _HEADER_TYPES:
+            if not 0 <= self.size <= MAX_ARCHIVE_HEADER:
+                raise CorruptedError("The archive inside the file is damaged (an oversized header).")
+            tar._locksmith_metadata = getattr(tar, '_locksmith_metadata', 0) + self.size
+            if tar._locksmith_metadata > MAX_ARCHIVE_NAMES:
+                raise CorruptedError('Archive metadata exceeds the limit.')
         if self.type == tarfile.GNUTYPE_SPARSE:
             raise CorruptedError(_SPARSE)
         member = super()._proc_member(tar)
@@ -1779,7 +1882,8 @@ def extract_archive(archive: Path, dest: Path, space: _DiskGuard | None = None,
         if "\x00" in name or "\x00" in (member.linkname or ""):
             skipped.append(name.replace("\x00", "\\0"))
             return None
-        if any(_name_too_long(part) for part in name.split("/")):
+        if (any(part in ("", ".", "..") or _name_too_long(part) for part in name.split("/"))
+                or IS_WINDOWS and "\\" in name):
             skipped.append(name)
             return None
         try:
@@ -1811,12 +1915,21 @@ def extract_archive(archive: Path, dest: Path, space: _DiskGuard | None = None,
             current.update(path=os.path.join(path, member.name), member=member)
         return member
 
-    dest.mkdir(mode=0o700, parents=True, exist_ok=False)
+    if sys.platform == "win32":
+        from .winprivate import create_file
+        create_file(os.path.abspath(dest), directory=True)
+    else:
+        dest.mkdir(mode=0o700, parents=True, exist_ok=False)
     fold = _ignores_case(dest)
     folders = []
     try:
         with tarfile.open(archive, "r:", tarinfo=_BoundedTarInfo) as tar:
-            for member in tar:
+            name_budget = MAX_ARCHIVE_NAMES
+            for count, member in enumerate(tar, 1):
+                name_budget -= len(member.name) + len(member.linkname) + sum(len(k) + len(v) for k, v in member.pax_headers.items())
+                if count > MAX_ARCHIVE_MEMBERS or name_budget < 0 or member.name.count("/") > MAX_ARCHIVE_DEPTH:
+                    raise LocksmithError("The archive inside the file holds more items, or deeper folders, than "
+                                         "Locksmith extracts.")
                 if space is not None and member.isreg():
                     space.need(member.size)
                 current.clear()
@@ -1845,7 +1958,7 @@ def extract_archive(archive: Path, dest: Path, space: _DiskGuard | None = None,
     except LocksmithError:
         scratch.discard(dest)
         raise
-    except (tarfile.TarError, OSError, ValueError) as e:
+    except (tarfile.TarError, OSError, ValueError, RecursionError) as e:
         # ValueError: values tarfile itself cannot handle in a crafted header.
         scratch.discard(dest)
         raise LocksmithError(f"Could not unpack the archive: {e}") from e
@@ -1934,6 +2047,10 @@ def change_access(path: Path, keys: DecryptKeys, change: AccessChange, allow_loc
         _check_keyfile(change.password, change.keyfile)
     adding = list(dict.fromkeys(change.add_recipients))
     _check_recipients(adding)
+    from . import parity
+    source_version = parity._version(path)
+    side = path.with_name(path.name + parity.EXTENSION)
+    previous = None
     armored = is_armored(path)
     with _open_source(path) as f:
         header, raw, fmt = _read_header(f)
@@ -1981,6 +2098,15 @@ def change_access(path: Path, keys: DecryptKeys, change: AccessChange, allow_loc
         except CorruptedError as e:
             raise LocksmithError("The change would make a file that can't be opened. Nothing was changed.") from e
         chk.check()
+        if os.path.lexists(side):
+            if is_link(side) or not side.is_file():
+                raise LocksmithError('Move the neighboring .lpar aside before changing access.')
+            rec = parity.read_recovery(side)
+            rep = parity.check(path, side, progress=chk.report, cancel=chk.cancel)
+            if not rep.intact or rec.sha256.hex() != rep.sha256 or rec.name != path.name:
+                raise LocksmithError('The neighboring .lpar does not match this file. Move it aside first.')
+            level = next(name for name, km in parity.LEVELS.items() if km == (rec.lay.k, rec.lay.m))
+            previous = level, rep.versions[1]
         chk.report(None, "Saving")
         tmp = temp_path(path.parent)
         try:
@@ -1998,33 +2124,33 @@ def change_access(path: Path, keys: DecryptKeys, change: AccessChange, allow_loc
             tmp.unlink(missing_ok=True)
             raise
     try:   # the source is closed first: Windows can't replace an open file
-        os.chmod(tmp, stat.S_IMODE(os.stat(path).st_mode))
+        if parity._version(path) != source_version:
+            raise LocksmithError('The source changed during the access update. Nothing replaced.')
         copy_zone_identifier(path, tmp)
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
     fsync_dir(path.parent)
-    _refresh_recovery(path, chk)
+    if previous is not None:
+        level, version = previous
+        try:
+            parity.create(path, level, progress=chk.report, cancel=chk.cancel, previous=version)
+        except (OSError, LocksmithError) as e:
+            # A repair from the old sidecar would bring the old slots back, old password included. Remove
+            # it, but only if it is still the one checked above (a restore by rename changes only ctime).
+            removed = False
+            try:
+                if parity._version(side)[:-1] == version[:-1]:
+                    side.unlink()
+                    removed = True
+            except OSError:
+                pass
+            if removed:
+                raise LocksmithError("Who can open the file was changed, but its recovery data could not be made "
+                                     "again, so the old recovery data was removed. Make new recovery data in "
+                                     "Tools.") from e
+            raise LocksmithError(f"Who can open the file was changed. {e} Old recovery data would restore the "
+                                 "access you removed: don't keep it.") from e
     chk.report(1.0, "Done")
     return AccessResult(path, sum(s["t"] == "pw" for s in new), sum(s["t"] != "pw" for s in new), you_can_open)
-
-
-def _refresh_recovery(path: Path, chk: _Checker):
-    """Rebuild the file's .lpar sidecar after its slots changed, at the same level. A stale one reports
-    the new slots as damage, and a repair from it would bring the old slots back, old password included."""
-    from . import parity
-    side = path.with_name(path.name + parity.EXTENSION)
-    if not side.is_file() or is_link(side):
-        return
-    try:
-        lay = parity.read_recovery(side).lay
-    except (LocksmithError, OSError):
-        return   # unreadable: it can't rebuild anything, old slots included
-    level = next(name for name, km in parity.LEVELS.items() if km == (lay.k, lay.m))
-    try:
-        parity.create(path, level, progress=chk.report, cancel=chk.cancel)
-    except BaseException:
-        side.unlink(missing_ok=True)
-        raise LocksmithError("Who can open the file was changed, but its recovery data could not be made again, "
-                             "so the old recovery data was removed. Make new recovery data in Tools.") from None

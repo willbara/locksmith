@@ -291,8 +291,12 @@ def test_imported_backup_cannot_supply_its_own_verify_keys(store, tmp_path):
     data = json.loads(path.read_text(encoding="utf-8"))
     data["verify"] = base64.b64encode(store.generate("Mallory").verify_raw).decode()
     path.write_text(json.dumps(data), encoding="utf-8")
-    imported = keys.KeyStore(tmp_path / "other").import_identity(path)
-    assert imported.key_text == imported.public   # unknown until unlocked, never taken from the file
+    other = keys.KeyStore(tmp_path / "other")
+    with pytest.raises(keys.WrongKeyError):
+        other.import_identity(path)
+    assert not other.identities and not other.path.exists()
+    imported = other.import_identity(path, 'pass phrase')
+    assert imported.key_text == ident.key_text and imported.pair_checked
 
 
 def test_upgrade_adds_signing_keys(store, signed):

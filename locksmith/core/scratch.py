@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 import threading
 from collections.abc import Iterator
@@ -26,7 +27,8 @@ from .errors import LocksmithError
 # .locksmith-<12 hex>.part (a file), .locksmith-<12 hex> (a staging folder), .locksmith-<12 hex>.tar
 _TEMP_NAME = re.compile(r"\.locksmith-[0-9a-f]{12}(\.part|\.tar)?")
 
-_lock = threading.Lock()
+_lock = threading.RLock()
+_active: set[str] = set()
 _journal: Path | None = None
 
 
@@ -35,12 +37,23 @@ def enable(journal: Path):
     _journal = Path(journal)
 
 
-def _read() -> list[str]:
+def _read() -> list:
     try:
-        entries = json.loads(_journal.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
+        raw = _journal.read_bytes()
+    except FileNotFoundError:
         return []
-    return [e for e in entries if isinstance(e, str)] if isinstance(entries, list) else []
+    try:
+        entries = json.loads(raw)
+    except (ValueError, RecursionError):
+        entries = None
+    if not isinstance(entries, list):
+        # Its paths can't be read, so it can't be acted on; refusing every later decryption wouldn't
+        # change that. Keep a copy for inspection and start a new one, never overwriting the old.
+        from .keys import write_secret_file
+        write_secret_file(_journal.with_name(f"{_journal.name}.unreadable-{secrets.token_hex(4)}"), raw)
+        _journal.unlink()
+        return []
+    return entries
 
 
 def _write(entries: list[str]):
@@ -55,21 +68,52 @@ def _update(change):
     if _journal is None:
         return
     with _lock:
-        try:
-            _write(change(_read()))
-        except OSError:
-            pass  # best effort: a journal that cannot be written must not stop decryption
+        _write(change(_read()))
 
 
 @contextmanager
 def tracked(path: Path) -> Iterator[Path]:
     """Record ``path`` for the duration of the block. Enter before creating it."""
-    entry = str(Path(path).absolute())
-    _update(lambda entries: [*entries, entry])
+    if _journal is None:
+        yield path
+        return
+    path = Path(path).absolute()
+    parent = path.parent.stat()
+    entry = [str(path), parent.st_dev, parent.st_ino]
+    with _lock:
+        if str(path) in _active or os.path.lexists(path):
+            raise FileExistsError(str(path))
+        _update(lambda entries: [*entries, entry])
+        _active.add(str(path))
     try:
         yield path
     finally:
-        _update(lambda entries: [e for e in entries if e != entry])
+        with _lock:
+            _active.discard(str(path))
+            if _absent(path, entry):
+                _forget(entry)
+
+
+def _forget(entry):
+    _update(lambda entries: [e for e in entries if e != entry])
+
+
+def _same_parent(path, entry):
+    try:
+        st = path.parent.stat()
+    except OSError:
+        return False
+    return isinstance(entry, str) or [st.st_dev, st.st_ino] == entry[1:]
+
+
+def _absent(path, entry):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return _same_parent(path, entry)
+    except OSError:
+        pass
+    return False
 
 
 # Plaintext that a failed or cancelled run leaves is overwritten before it is deleted when
@@ -111,16 +155,24 @@ def clean_leftovers() -> int:
     if _journal is None:
         return 0
     with _lock:
+        active = _active.copy()
         entries = _read()
-        try:
-            _write([])
-        except OSError:
-            return 0
     removed = 0
     for entry in entries:
-        path = Path(entry)
-        if not _TEMP_NAME.fullmatch(path.name) or not path.is_absolute() or not path.exists():
+        if not (isinstance(entry, str) or (isinstance(entry, list) and len(entry) == 3
+                                          and isinstance(entry[0], str))):
             continue
+        path = Path(entry if isinstance(entry, str) else entry[0])
+        if str(path) in active:
+            continue
+        if not _TEMP_NAME.fullmatch(path.name) or not path.is_absolute():
+            _forget(entry)
+            continue
+        if not _same_parent(path, entry):
+            continue
+        existed = os.path.lexists(path)
         discard(path, always_shred=True)
-        removed += not path.exists()
+        if _absent(path, entry) and (existed or not isinstance(entry, str)):
+            _forget(entry)
+            removed += existed
     return removed

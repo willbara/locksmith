@@ -103,7 +103,7 @@ def test_jpeg(tmp_path):
              + _seg(0xE9, b"PRIVATE-SECRET"))
     evil = jpg[:2] + extra + jpg[2:] + b"TRAILER-SECRET-video"
     out, stats = _roundtrip(tmp_path, "photo.jpg", evil)
-    assert stats == {"stripped": 1}
+    assert stats == {"stripped": 1, "trailing": 1}
     for s in SECRETS[:4] + [b"MPF-SECRET", b"PRIVATE-SECRET"]:
         assert s not in out, s
     assert b"ICC_PROFILE" in out, "colour profile must be kept"
@@ -165,7 +165,7 @@ def test_png(tmp_path):
              + _png_chunk(b"gAMA", struct.pack(">I", 45455)))
     evil = png[:iend] + extra + png[iend:] + b"TRAILER-SECRET"
     out, stats = _roundtrip(tmp_path, "shot.png", evil)
-    assert stats == {"stripped": 1}
+    assert stats == {"stripped": 1, "trailing": 1}
     for s in SECRETS:
         assert s not in out, s
     assert b"gAMA" in out
@@ -400,6 +400,8 @@ def test_data_after_the_image_is_counted(tmp_path):
     out, stats = _roundtrip(tmp_path, "motion.jpg", jpg + video)
     assert stats == {"stripped": 1, "trailing": 1} and out.endswith(b"\xff\xd9")
     assert _roundtrip(tmp_path, "extra.png", png + video)[1] == {"stripped": 1, "trailing": 1}
-    assert _roundtrip(tmp_path, "padded.jpg", jpg + bytes(16))[1] == {"stripped": 1}   # padding isn't content
+    assert _roundtrip(tmp_path, "padded.jpg", jpg + bytes(16))[1] == {"stripped": 1, "trailing": 1}
+    webp, _ = _image('WEBP')
+    assert _roundtrip(tmp_path, 'extra.webp', webp + video)[1] == {'stripped': 1, 'trailing': 1}
     (tmp_path / "plain.jpg").write_bytes(jpg)
     assert metadata.plan_for(tmp_path / "plain.jpg").trailing == 0

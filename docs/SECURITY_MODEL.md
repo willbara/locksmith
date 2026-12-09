@@ -15,6 +15,9 @@ the format of Cryptor 1.x, the former name of the app. Locksmith does not read C
 - **Key slots:** a random 256-bit data key (DEK) encrypts the file. Each slot wraps the DEK with
   AES-256-GCM.
   - A password slot uses the KDF output. When a keyfile is set, HKDF mixes in SHA-512 of the keyfile.
+    For a keyfile without a password, the empty password input is fixed: the password KDF is not
+    repeated per candidate keyfile. Use a generated random keyfile; length does not establish entropy.
+    All slots are alternatives: a classical slot or guessable password can bypass a hybrid slot.
   - A classical recipient slot uses an ephemeral X25519 exchange and HKDF.
   - A hybrid slot also encapsulates to the ML-KEM-768 key of the recipient. Its key comes from the two
     shared secrets and the transcript. Thus an attacker must break both X25519 and ML-KEM-768.
@@ -71,8 +74,8 @@ protection against root, the kernel, or malware that already controls your accou
   After you unlock, Locksmith tells you to open it again. The lock is a privacy screen, not a password
   lock. A click or a key brings the window back, and identities without a passphrase stay usable. If
   other persons can use your computer, give your identities a passphrase.
-- **Clipboard:** Locksmith marks copied passwords and decrypted text, so that clipboard managers do not
-  keep them. It clears them after 30 seconds, when the window locks and when Locksmith closes.
+- **Clipboard:** Locksmith asks clipboard managers not to keep passwords or decrypted text. It clears
+  its own copy after 30 seconds, on lock or on close. These hints cannot erase a copy another program took.
 
 The desktop portal refuses requests from a non-dumpable process. Thus Locksmith uses its own file
 dialogs. It reads the dark or light setting of the system through a short-lived helper process.
@@ -117,9 +120,11 @@ or the config folder). Thus another user cannot connect to it or prevent the sta
   These can keep old copies.
 - **Recovery data:** recovery data (`.lpar`) is made from the contents of the file. Locksmith can
   rebuild a small file from it alone. For an unencrypted file, keep the recovery data as safe as the
-  file, or encrypt the file first. When you shred a file, Locksmith also shreds its `.lpar`. When you
-  change who can open a file, Locksmith makes its `.lpar` again, so that a repair cannot bring back the
-  old key slots.
+  file, or encrypt the file first. Encrypt and Decrypt do not shred or delete inputs. If using Tools →
+  Shred, select any recovery files separately. When you change who can open a file, Locksmith makes
+  its `.lpar` again and removes the old one, only after checking that it is the same `.lpar` it read,
+  so that a repair cannot bring back the old key slots. If the new one can't be made, the old one is
+  removed and you're asked to make new recovery data. Repair creates a separate file.
 - **TPM sealing:** TPM sealing prevents use of an identity from a copied disk or backup. On the same
   computer, any program that runs as you can tell the TPM to unseal it. Give the identity a passphrase
   to prevent this.

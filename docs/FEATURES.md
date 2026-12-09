@@ -16,7 +16,8 @@
   zlib, LZMA, bzip2 or an automatic choice.
 - **Content:** files, folders, bundles of more than one item, and text messages. Each file can have an
   encrypted note. ASCII armor and a verify-only mode are also available.
-- **Shredding:** Locksmith can shred the originals after encryption.
+- **Readback:** Verify saved output checks the serialized header and authenticates the payload. Encrypt and
+  Decrypt keep originals and neighboring recovery files. Shredding is a separate action in Tools.
 
 ## Privacy
 
@@ -28,7 +29,8 @@
 - **Hidden file names:** the encrypted file gets a random name. The real name stays in the encrypted
   metadata.
 - **Photo metadata:** Locksmith can remove location, camera data and dates from JPEG, PNG and WebP
-  files without loss of image quality. It can also remove the file times. It also removes data that is
+  files without re-encoding the pixels. Only supported numerical colour-profile tags are preserved;
+  removing a profile can change colour rendering. This does not anonymize the picture. Locksmith can also remove the file times. It also removes data that is
   after the image, for example the video of a motion photo or an HDR layer. Locksmith tells you when it
   removes such data, and it does not shred that original.
 - **Folders:** folder archives never record user names or group names.
@@ -44,7 +46,11 @@
   computer.
 - **Backups:** you can export an identity as a backup file, as backup words, as Shamir shares, or as a
   printable paper backup. A paper backup has a QR code and the backup words. To restore it, take a photo
-  of the page or scan it.
+  of the page or scan it. Importing a protected backup asks for its passphrase, so Locksmith can check
+  that the private and public keys belong together before the identity is used as "you".
+- **Checked key pairs:** an identity is offered as "you" (a recipient, or proof that you can still open
+  a file) only after its key pair has been checked. A passphrase-protected or TPM-sealed identity saved
+  before this check existed shows as unverified until you unlock it once.
 - **Sharing:** you can share a public key as text or as a QR code.
 - **Recipients:** a file does not name its recipients. A signed file can include a list of its
   recipients inside the encryption ("Address it to the selected people" on the Encrypt page). This list
@@ -64,7 +70,11 @@
 
 ## Share
 
-- Copy a file to the clipboard, send it by email, or copy it as text that you can paste.
+- Copy, email or paste an encrypted file. What is sent is a private copy, checked first: a file encrypted
+  in this session must match what Encrypt wrote, byte for byte. Any other Locksmith or age file must be
+  encrypted from its first byte to its last, so a cut-off armored message, or text added after the
+  ciphertext, is not sent. Without the key the ciphertext itself can't be checked, and for a binary age
+  file only its header and length are.
 - Split a file into parts of a maximum size, and join the parts again.
 - Send encrypted text messages.
 - Show a password as a QR code.
@@ -78,7 +88,8 @@
 - Detached signatures (`.lsig`): sign and verify.
 - Verification of minisign, SSH (`ssh-keygen -Y sign`) and OpenPGP signatures. OpenPGP verification
   uses GnuPG `.sig` or `.asc` files and one public key, with no keyring.
-- Recovery data (`.lpar`) that repairs files that failing storage has damaged.
+- Owner-private recovery files (`.lpar`). Repair confirms the input versions, size change and expected digest,
+  then saves a separate `.repaired` copy without replacing either input.
 - A keyfile generator and a shredder.
 
 ## Desktop

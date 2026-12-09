@@ -40,7 +40,7 @@ On Linux (x86_64 or aarch64), with `curl`, `tar`, `xz` and binutils:
 For Windows, on Linux with 64-bit Wine:
 
 ```sh
-./packaging/build_windows.sh
+RELEASE_COMMIT=<full-reviewed-commit> RELEASE_SIGNING_KEY=<publisher-fingerprint> ./packaging/build_windows.sh
 ```
 
 The AppImage runs on Linux with glibc 2.34 or later. The `.exe` runs on Windows 10 1903 or later.

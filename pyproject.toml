@@ -11,7 +11,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "PySide6-Essentials>=6.8",
-    "cryptography>=48",  # first release whose OpenSSL wheels have ML-KEM and ML-DSA
+    "cryptography>=51.0.1",
     "segno>=1.6",
     "bcrypt>=4.1",       # opens passphrase-protected OpenSSH private keys (bcrypt-pbkdf)
     "backports.zstd>=1.0; python_version < '3.14'",

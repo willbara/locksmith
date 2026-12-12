@@ -184,7 +184,9 @@ mkdir -p dist
 OUT="dist/Locksmith-$ARCH.AppImage"
 rm -f "$OUT"   # appimagetool refuses to overwrite an existing image
 ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$TOOLS/appimagetool-$APPIMAGETOOL_VERSION-$ARCH.AppImage" \
-    --no-appstream --runtime-file "$TOOLS/runtime-$RUNTIME_VERSION-$ARCH" -n "$APPDIR" "$OUT" >/dev/null
+    --no-appstream --runtime-file "$TOOLS/runtime-$RUNTIME_VERSION-$ARCH" \
+    --mksquashfs-opt -b --mksquashfs-opt 256K \
+    --mksquashfs-opt -Xcompression-level --mksquashfs-opt 19 "$APPDIR" "$OUT" >/dev/null
 chmod +x "$OUT"
 
 if [ "${SKIP_TESTS:-0}" != "1" ]; then

@@ -12,11 +12,12 @@ from ..widgets import Dropdown, LinkButton, ToggleRow, label
 
 
 def show_key_qr(title: str, raw: bytes):
-    """A public key as a QR code. A locksmith3 key is too large, so its code holds only its hash."""
+    """Show a key, or its fingerprint when it is too large for a QR code."""
+    text = keys.qr_text(raw)
     caption = ("This code holds the key's fingerprint, not the key: the key is too large for a QR code. Send "
                "the key as text, and whoever receives it checks it against this code."
-               if keys.can_verify(raw) else "")
-    dialogs.qr_view(title, keys.qr_text(raw), caption)
+               if text.startswith(keys.QR_FINGERPRINT) else "")
+    dialogs.qr_view(title, text, caption)
 
 
 # ── signing ──────────────────────────────────────────────────────────────────

@@ -38,7 +38,7 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF, HKDFExpand
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from . import sshkeys
+from . import pq, sshkeys
 from .errors import CorruptedError, LocksmithError, WrongKeyError
 
 INTRO = b"age-encryption.org/"
@@ -209,6 +209,8 @@ def recipient_text(public: bytes) -> str:
         return bech32_encode("age", public)
     if len(public) == X25519_LEN + MLKEM_PUBLIC_LEN:
         return bech32_encode("age1pq", public[X25519_LEN:] + public[:X25519_LEN])
+    if len(public) in pq.BY_RECIPIENT_LEN:
+        raise LocksmithError("age supports only X25519 and ML-KEM-768 Locksmith recipients.")
     raise LocksmithError("Only Locksmith keys can be written as age recipients.")
 
 
@@ -236,6 +238,8 @@ def recipient_for(raw: bytes, ssh_blob: bytes | None = None) -> Recipient:
         return Recipient("X25519", raw)
     if len(raw) == X25519_LEN + MLKEM_PUBLIC_LEN:
         return Recipient("mlkem768x25519", raw)
+    if len(raw) in pq.BY_RECIPIENT_LEN:
+        raise LocksmithError("age supports only X25519 and ML-KEM-768 Locksmith recipients.")
     raise LocksmithError("A recipient's public key is invalid.")
 
 

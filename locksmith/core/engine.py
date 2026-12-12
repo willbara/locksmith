@@ -52,7 +52,6 @@ from typing import BinaryIO
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey, MLKEM768PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import (
     X25519PrivateKey,
     X25519PublicKey,
@@ -62,7 +61,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from . import compress as comp
 from . import kdf as kdfmod
-from . import metadata, scratch, signing, sshkeys
+from . import metadata, pq, scratch, signing, sshkeys
 from .ciphers import NONCE_SIZE, SUITES, SuiteCipher, layer_key_sizes
 from .errors import CancelledError, CorruptedError, LocksmithError, WrongKeyError
 from .osutil import (
@@ -103,8 +102,8 @@ def looks_encrypted(head: bytes) -> bool:
     return head[:6] == b"LOCKED"
 HYBRID = "x25519-mlkem768"
 SSH_RSA = "ssh-rsa"
-RECIPIENT_SLOTS = ("x25519", HYBRID, SSH_RSA)
-X25519_LEN, MLKEM_PUBLIC_LEN, MLKEM_SEED_LEN, MLKEM_CT_LEN = 32, 1184, 64, 1088
+RECIPIENT_SLOTS = ("x25519", *pq.BY_SLOT, SSH_RSA)
+X25519_LEN = pq.X25519_LEN
 EXTENSION = ".locked"
 ARMOR_BEGIN = "-----BEGIN LOCKSMITH MESSAGE-----"
 ARMOR_END = "-----END LOCKSMITH MESSAGE-----"
@@ -388,7 +387,7 @@ def _check_recipients(recipients: list[bytes]):
             raise LocksmithError("A recipient's public key is invalid.")
         if sshkeys.is_rsa_raw(rpk):
             sshkeys.recipient_from_raw(rpk)   # raises unless a usable RSA key
-        elif len(rpk) not in (X25519_LEN, X25519_LEN + MLKEM_PUBLIC_LEN):
+        elif len(rpk) != X25519_LEN and len(rpk) not in pq.BY_RECIPIENT_LEN:
             raise LocksmithError("A recipient's public key is invalid.")
 
 
@@ -489,12 +488,14 @@ def _recipient_kek(shared: bytes, epk: bytes, rpk: bytes, fmt: Format) -> bytes:
     return _hkdf(shared, 32, epk + rpk, fmt.label + b"x25519")
 
 
-def _hybrid_kek(ss_x: bytes, ss_m: bytes, epk: bytes, kem_ct: bytes, rpk: bytes, fmt: Format) -> bytes:
+def _hybrid_kek(ss_x: bytes, ss_m: bytes, epk: bytes, kem_ct: bytes, rpk: bytes,
+                fmt: Format, kind: str) -> bytes:
     """Combine both shared secrets: the result stays secret unless X25519 *and*
     ML-KEM are broken. The transcript (ephemeral key, KEM ciphertext, recipient's
     full public key) is bound in as well."""
     transcript = hashlib.sha256(epk + kem_ct + rpk).digest()
-    return _hkdf(ss_m + ss_x, 32, transcript, fmt.hybrid_label)
+    label = fmt.hybrid_label if kind == HYBRID else fmt.label + kind.encode()
+    return _hkdf(ss_m + ss_x, 32, transcript, label)
 
 
 def _x25519_exchange(sk: X25519PrivateKey, pk_raw: bytes) -> bytes:
@@ -629,13 +630,17 @@ def _recipient_slot(rpk: bytes, dek: bytes, fmt: Format) -> dict:
     if len(rpk) == X25519_LEN:
         nonce, wrapped = _wrap(_recipient_kek(ss_x, epk, rpk, fmt), dek, b"x25519", fmt)
         return {"t": "x25519", "epk": _b64(epk), "n": _b64(nonce), "w": _b64(wrapped)}
+    profile = pq.BY_RECIPIENT_LEN[len(rpk)]
+    kind = profile.slot
+    if fmt.version < 2 and kind != HYBRID:
+        raise LocksmithError("This recipient requires version 2 of the Locksmith format.")
     try:
-        ss_m, kem_ct = MLKEM768PublicKey.from_public_bytes(rpk[X25519_LEN:]).encapsulate()
+        ss_m, kem_ct = profile.public_key.from_public_bytes(rpk[X25519_LEN:]).encapsulate()
     except ValueError:
         raise LocksmithError("A recipient's post-quantum key is invalid.") from None
-    kek = _hybrid_kek(ss_x, ss_m, epk, kem_ct, rpk, fmt)
-    nonce, wrapped = _wrap(kek, dek, HYBRID.encode(), fmt)
-    return {"t": HYBRID, "epk": _b64(epk), "kct": _b64(kem_ct), "n": _b64(nonce), "w": _b64(wrapped)}
+    kek = _hybrid_kek(ss_x, ss_m, epk, kem_ct, rpk, fmt, kind)
+    nonce, wrapped = _wrap(kek, dek, kind.encode(), fmt)
+    return {"t": kind, "epk": _b64(epk), "kct": _b64(kem_ct), "n": _b64(nonce), "w": _b64(wrapped)}
 
 
 def recipient_slot_target(real: int, password: bool) -> int:
@@ -685,7 +690,8 @@ def _decoy_slots(recipient_slots: list[dict], password: bool, known: list[bytes]
                 continue
             decoys += [_recipient_slot(secrets.choice(targets), secrets.token_bytes(32), fmt) for _ in range(extra)]
         else:
-            decoys += [_recipient_slot(raw, secrets.token_bytes(32), fmt) for raw in _decoy_keys(extra, kind == HYBRID)]
+            decoys += [_recipient_slot(raw, secrets.token_bytes(32), fmt)
+                       for raw in _decoy_keys(extra, pq.BY_SLOT.get(kind))]
         room -= extra
     return decoys
 
@@ -698,12 +704,12 @@ def _throwaway_rsa(size: int) -> list[bytes]:
     return [sshkeys.public_blob(rsa.generate_private_key(public_exponent=65537, key_size=size * 8).public_key())]
 
 
-def _decoy_keys(n: int, hybrid: bool) -> list[bytes]:
+def _decoy_keys(n: int, profile: pq.Kem | None) -> list[bytes]:
     keys = []
     for _ in range(n):
         raw = X25519PrivateKey.generate().public_key().public_bytes_raw()
-        if hybrid:
-            raw += MLKEM768PrivateKey.generate().public_key().public_bytes_raw()
+        if profile is not None:
+            raw += profile.private_key.generate().public_key().public_bytes_raw()
         keys.append(raw)
     return keys
 
@@ -789,9 +795,9 @@ def _check_header(h: dict, fmt: Format):
             kdfmod.validate(slot["kdf"], slot["p"])
         elif kind == "x25519":
             _b64len(slot["epk"], X25519_LEN)
-        elif kind == HYBRID:
+        elif kind in pq.BY_SLOT and (fmt.version >= 2 or kind == HYBRID):
             _b64len(slot["epk"], X25519_LEN)
-            _b64len(slot["kct"], MLKEM_CT_LEN)
+            _b64len(slot["kct"], pq.BY_SLOT[kind].ciphertext_len)
         elif kind == SSH_RSA and fmt.version >= 2:
             # RSA-OAEP ciphertext: as long as the key's modulus, 2048 to 16384 bits.
             if len(_b64len(slot["c"], max_len=sshkeys.MAX_RSA_BITS // 8)) < sshkeys.MIN_RSA_BITS // 8:
@@ -808,7 +814,7 @@ def _info_from_header(header: dict, raw: bytes, fmt: Format) -> FileInfo:
         password_slots=[{"kdf": s["kdf"], "params": s["p"], "keyfile": s.get("kf", False)}
                         for s in pw],
         recipient_slots=sum(1 for s in header["slots"] if s.get("t") in RECIPIENT_SLOTS),
-        post_quantum_slots=sum(1 for s in header["slots"] if s.get("t") == HYBRID),
+        post_quantum_slots=sum(1 for s in header["slots"] if s.get("t") in pq.BY_SLOT),
         needs_keyfile=any(s.get("kf") for s in pw),
         header_size=len(raw),
         format_version=fmt.version,
@@ -830,11 +836,13 @@ class _Identity:
     """A raw private key (classical or hybrid) prepared for unwrapping slots."""
 
     def __init__(self, raw: bytes):
-        if len(raw) not in (X25519_LEN, X25519_LEN + MLKEM_SEED_LEN):
-            raise LocksmithError("An identity's private key is damaged.")
+        try:
+            self.profile = pq.private_profile(raw)
+        except ValueError:
+            raise LocksmithError("An identity's private key is damaged.") from None
         self.x25519 = X25519PrivateKey.from_private_bytes(raw[:X25519_LEN])
         self.x25519_public = self.x25519.public_key().public_bytes_raw()
-        self.mlkem = MLKEM768PrivateKey.from_seed_bytes(raw[X25519_LEN:]) if len(raw) > X25519_LEN else None
+        self.mlkem = pq.private_key(raw, self.profile) if self.profile is not None else None
         self.public = self.x25519_public + (self.mlkem.public_key().public_bytes_raw() if self.mlkem else b"")
 
 
@@ -857,7 +865,9 @@ def _unlock(header: dict, raw: bytes, keys: DecryptKeys, chk: _Checker, fmt: For
     rsa_keys = [s for s in keys.ssh if s.rsa_key is not None]
     opened_by = None
     for slot in header["slots"]:
-        if slot["t"] == SSH_RSA:
+        chk.check()
+        slot_kind = slot["t"]
+        if slot_kind == SSH_RSA:
             for ident in rsa_keys:
                 ct = _unb64(slot["c"])
                 secret = sshkeys.rsa_decrypt(ident.rsa_key, ct, fmt.label + SSH_RSA.encode())
@@ -871,24 +881,26 @@ def _unlock(header: dict, raw: bytes, keys: DecryptKeys, chk: _Checker, fmt: For
             if dek:
                 break
             continue
-        if slot["t"] not in ("x25519", HYBRID) or not idents:
+        if slot_kind not in RECIPIENT_SLOTS or not idents:
             continue
         epk = _unb64(slot["epk"])
+        eph = X25519PublicKey.from_public_bytes(epk)
+        profile = pq.BY_SLOT.get(slot_kind)
+        kem_ct = _unb64(slot["kct"]) if profile is not None else None
         for ident in idents:
+            if profile is not None and ident.profile != profile:
+                continue
             try:
-                ss_x = ident.x25519.exchange(X25519PublicKey.from_public_bytes(epk))
+                ss_x = ident.x25519.exchange(eph)
             except ValueError:
                 continue
-            if slot["t"] == "x25519":
+            if profile is None:
                 kek, kind = _recipient_kek(ss_x, epk, ident.x25519_public, fmt), b"x25519"
-            elif ident.mlkem is not None:
-                kem_ct = _unb64(slot["kct"])
-                # ML-KEM never fails here: a wrong key yields a random secret
-                # ("implicit rejection"), which the authenticated unwrap then rejects.
-                ss_m = ident.mlkem.decapsulate(kem_ct)
-                kek, kind = _hybrid_kek(ss_x, ss_m, epk, kem_ct, ident.public, fmt), HYBRID.encode()
             else:
-                continue
+                # The KEM uses implicit rejection. The authenticated unwrap detects a wrong key.
+                ss_m = ident.mlkem.decapsulate(kem_ct)
+                kek = _hybrid_kek(ss_x, ss_m, epk, kem_ct, ident.public, fmt, slot_kind)
+                kind = slot_kind.encode()
             dek = committed(_unwrap(kek, _unb64(slot["n"]), _unb64(slot["w"]), kind, fmt))
             if dek:
                 opened_by = ident.public
@@ -1201,7 +1213,7 @@ def _decrypt_stream(f: BinaryIO, total: int, header: dict, raw_header: bytes,
                 stage = frame_stage
                 if kind == KIND_SIG:
                     signature += plain
-                    if len(signature) > signing.LOCKED_LEN:
+                    if len(signature) > signing.MAX_LOCKED_LEN:
                         raise CorruptedError("The file's signature is damaged.")
                 elif kind != KIND_PAD:
                     written += len(plain)

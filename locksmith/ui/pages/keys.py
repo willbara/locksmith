@@ -6,7 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QApplication, QFileDialog, QVBoxLayout
 
-from ...core import age, keys, qrdecode
+from ...core import age, keys, pq, qrdecode
 from ...core.errors import LocksmithError
 from ...core.keys import fingerprint, tpm_available, write_secret_file
 from ...core.osutil import IS_WINDOWS
@@ -68,8 +68,7 @@ class KeysPage(Page):
         how.lay.setSpacing(6)
         how.add(label("How it works", "h2"))
         how.add(label(
-            "1.  Create an identity. It is a key pair made on this device (X25519 + ML-KEM-768,\n"
-            "     so files sent to you also resist future quantum computers).\n"
+            "1.  Create an identity. Its X25519 and ML-KEM keys are made on this device.\n"
             "2.  Send your public key to friends. It only lets people encrypt files for you.\n"
             "3.  Add their public keys as contacts, then pick them under Encrypt → Public keys.\n"
             "Only the matching private key can open the file. It stays on this device unless you back it up.\n"
@@ -114,12 +113,13 @@ class KeysPage(Page):
             self.ident_box.addWidget(label("No identities yet. Create one to receive encrypted files.",
                                            "caption"))
         for ident in self.store.identities:
+            kem = keys.kem_profile(ident.public_raw)
             created = time.strftime("%d %b %Y", time.localtime(ident.created))
             lock = "Passphrase protected" if ident.is_locked else "Not passphrase protected"
             needs_unlock = not ident.pair_checked or (ident.can_sign and ident.verify_raw is None)
             kind = ("Unverified; unlock to check key pair" if not ident.pair_checked else
                     "Post-quantum, unlock to add signing" if needs_unlock else
-                    "Post-quantum, signs" if ident.can_sign else "Classical")
+                    f"{kem.label}, signs" if kem else "Classical")
             sealed = "  ·  sealed to this device's TPM" if ident.is_sealed else ""
             row = _KeyRow(ident.name, fingerprint(ident.key_raw),
                           f"{kind}  ·  {lock}{sealed}  ·  created {created}")
@@ -138,8 +138,9 @@ class KeysPage(Page):
                        lambda _=0, i=ident: self._set_passphrase(i))
             if ident.pair_checked:
                 row.action("copy", "Copy public key", lambda _=0, i=ident: self._copy(i.key_text))
-                row.action("share", "Copy as an age recipient (for age and rage)",
-                           lambda _=0, i=ident: self._copy_age(i))
+                if kem is None or kem is pq.ML_KEM_768:
+                    row.action("share", "Copy as an age recipient (for age and rage)",
+                               lambda _=0, i=ident: self._copy_age(i))
                 row.action("qr", "Show public key as QR", lambda _=0, i=ident: show_key_qr(i.name, i.key_raw))
             row.action("download", "Export backup", lambda _=0, i=ident: self._export(i))
             row.action("message", "Show backup words", lambda _=0, i=ident: self._backup_words(i))
@@ -180,6 +181,12 @@ class KeysPage(Page):
         s = Sheet("New identity", "A key pair for receiving encrypted files.", icon="user")
         name = LineEdit("Name, e.g. “Work laptop”")
         s.add(name)
+        kem = Dropdown({
+            pq.ML_KEM_768.slot: "ML-KEM-768 · default and age compatible",
+            pq.ML_KEM_1024.slot: "ML-KEM-1024 + ML-DSA-87 · higher strength",
+        })
+        s.add(Field("Post-quantum profile", kem, "The higher-strength profile requires a current Locksmith "
+                    "version at both ends. Both profiles also use X25519 and Ed25519."))
         s.add(label("PASSPHRASE (RECOMMENDED)", "label"))
         pw = PasswordField("Protects the private key on this device", strength=True, generate=False)
         s.add(pw)
@@ -195,8 +202,8 @@ class KeysPage(Page):
             return
         if not pw.text() and not self._confirm_no_passphrase():
             return
-        n, p = name.text(), pw.text() or None
-        run_task(lambda r, c: self.store.generate(n, p),
+        n, p, profile = name.text(), pw.text() or None, pq.BY_SLOT[kem.value()]
+        run_task(lambda r, c: self.store.generate(n, p, kem=profile),
                  lambda ident: (self.reload(True), toast(f"Created “{ident.name}”", "key")),
                  lambda m, k: dialogs.error(m), parent=self)
 

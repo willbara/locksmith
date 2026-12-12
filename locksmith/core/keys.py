@@ -1,19 +1,8 @@
 """Identities (your key pairs) and contacts (other people's public keys).
 
-Two kinds of key exist:
-
-* classical: X25519 only. Public keys look like ``locksmith1…``.
-* hybrid post-quantum: X25519 plus ML-KEM-768. Public keys look like ``locksmith2…``.
-  Files encrypted to them stay safe unless *both* algorithms are broken, which
-  protects against "harvest now, decrypt later" by a future quantum computer.
-
-Hybrid identities also sign, with Ed25519 and ML-DSA-65 keys derived from their
-private key (docs/FORMAT.md §13). Their full public key adds the two verify keys and
-looks like ``locksmith3…``; files are still encrypted to its first 1216 bytes.
-
-Raw forms passed to the engine: public keys are 32 bytes (classical) or
-32 + 1184 bytes (hybrid); private keys are 32 bytes or 32 + 64 bytes (the X25519
-key followed by the ML-KEM seed).
+Classical identities use X25519. Hybrid identities have an additional ML-KEM key
+and can sign with Ed25519 and ML-DSA. See docs/FORMAT.md §§9–10 and 13 for the
+public and private encodings and the two hybrid profiles.
 """
 
 from __future__ import annotations
@@ -38,13 +27,17 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
-from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey, MLDSA65PublicKey
-from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey, MLKEM768PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import (
+    MLDSA65PrivateKey,
+    MLDSA65PublicKey,
+    MLDSA87PrivateKey,
+    MLDSA87PublicKey,
+)
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from . import age, kdf, sshkeys
+from . import age, kdf, pq, sshkeys
 from .errors import LocksmithError, WrongKeyError
 from .osutil import config_base, fsync_dir, legacy_config_base, open_new
 from .sysenv import clean_env
@@ -61,7 +54,20 @@ HYBRID_PUBLIC_LEN = X25519_LEN + MLKEM_PUBLIC_LEN
 HYBRID_PRIVATE_LEN = X25519_LEN + MLKEM_SEED_LEN
 VERIFY_LEN = ED25519_LEN + MLDSA_PUBLIC_LEN
 SIGNING_PUBLIC_LEN = HYBRID_PUBLIC_LEN + VERIFY_LEN
-PREFIXES = {X25519_LEN: PUBKEY_PREFIX, HYBRID_PUBLIC_LEN: HYBRID_PREFIX, SIGNING_PUBLIC_LEN: SIGNING_PREFIX}
+VERIFY_87_LEN = ED25519_LEN + 2592
+_ENCRYPTION_SIZES = {
+    SIGNING_PUBLIC_LEN: HYBRID_PUBLIC_LEN,
+    pq.ML_KEM_1024.recipient_len + VERIFY_87_LEN: pq.ML_KEM_1024.recipient_len,
+}
+PREFIXES = {
+    X25519_LEN: PUBKEY_PREFIX,
+    HYBRID_PUBLIC_LEN: HYBRID_PREFIX,
+    SIGNING_PUBLIC_LEN: SIGNING_PREFIX,
+    pq.ML_KEM_1024.recipient_len: "locksmith4",
+    pq.ML_KEM_1024.recipient_len + VERIFY_87_LEN: "locksmith5",
+}
+_WORD_COUNTS = tuple((size + 4) // 2 for size in pq.PRIVATE_SIZES)
+_PAPER_LENGTHS = tuple(((size + 4) * 8 + 4) // 5 for size in pq.PRIVATE_SIZES)
 QR_FINGERPRINT = "LOCKSMITH3:FP:"    # a locksmith3 key's QR code holds only its hash
 
 
@@ -105,21 +111,39 @@ def tpm_unseal(blob: bytes) -> bytes:
 
 
 def is_hybrid(raw: bytes) -> bool:
-    return len(raw) in (HYBRID_PUBLIC_LEN, HYBRID_PRIVATE_LEN, SIGNING_PUBLIC_LEN)
+    return kem_profile(raw) is not None or (
+        len(raw) in (pq.LEGACY_PRIVATE_LEN, pq.TAGGED_PRIVATE_LEN)
+        and _valid_private_encoding(raw))
 
 
-def signing_keys(raw: bytes) -> tuple[Ed25519PrivateKey, MLDSA65PrivateKey]:
-    """The Ed25519 and ML-DSA-65 keys derived from a hybrid private key (FORMAT.md §13).
+def _valid_private_encoding(raw: bytes) -> bool:
+    try:
+        pq.private_profile(raw)
+    except ValueError:
+        return False
+    return True
+
+
+def kem_profile(public: bytes) -> pq.Kem | None:
+    raw = encryption_part(public)
+    return None if sshkeys.is_rsa_raw(raw) else pq.BY_RECIPIENT_LEN.get(len(raw))
+
+
+def signing_keys(raw: bytes) -> tuple[Ed25519PrivateKey, MLDSA65PrivateKey | MLDSA87PrivateKey]:
+    """The Ed25519 and ML-DSA keys derived from a hybrid private key (FORMAT.md §13).
     A classical key has none: a quantum computer could recover it from its public key,
     and with it any key derived from it."""
-    if len(raw) != HYBRID_PRIVATE_LEN:
+    if not _valid_private_encoding(raw) or len(raw) == X25519_LEN:
         raise LocksmithError("Only post-quantum identities can sign. Upgrade this identity on the Keys page "
                              "first.")
 
     def seed(name: bytes) -> bytes:
         return HKDF(hashes.SHA512(), 32, b"", SIGNING_LABEL + name).derive(raw)
 
-    return Ed25519PrivateKey.from_private_bytes(seed(b"ed25519")), MLDSA65PrivateKey.from_seed_bytes(seed(b"ml-dsa-65"))
+    ed = Ed25519PrivateKey.from_private_bytes(seed(b"ed25519"))
+    if pq.private_profile(raw) is pq.ML_KEM_1024:
+        return ed, MLDSA87PrivateKey.from_seed_bytes(seed(b"ml-dsa-87"))
+    return ed, MLDSA65PrivateKey.from_seed_bytes(seed(b"ml-dsa-65"))
 
 
 def verify_key(raw: bytes) -> bytes:
@@ -130,28 +154,27 @@ def verify_key(raw: bytes) -> bytes:
 
 def encryption_part(raw: bytes) -> bytes:
     """The part of a raw public key that files are encrypted to."""
-    return raw[:HYBRID_PUBLIC_LEN] if len(raw) == SIGNING_PUBLIC_LEN else raw
+    return raw[:_ENCRYPTION_SIZES[len(raw)]] if can_verify(raw) else raw
 
 
 def can_verify(raw: bytes) -> bool:
-    return len(raw) == SIGNING_PUBLIC_LEN
+    return len(raw) in _ENCRYPTION_SIZES
 
 
 def qr_text(raw: bytes) -> str:
     """What a public key's QR code holds: the key, or only the hash of a locksmith3 key,
     which is too large for a QR code."""
-    if can_verify(raw):
+    if can_verify(raw) or kem_profile(raw) is pq.ML_KEM_1024:
         return QR_FINGERPRINT + hashlib.sha256(raw).hexdigest().upper()
     return encode_public(raw)
 
 
 def public_from_private(raw: bytes) -> bytes:
     """Derive the raw public key (classical or hybrid) from a raw private key."""
-    if len(raw) not in (X25519_LEN, HYBRID_PRIVATE_LEN):
-        raise ValueError("wrong private key length")
+    profile = pq.private_profile(raw)
     pub = X25519PrivateKey.from_private_bytes(raw[:X25519_LEN]).public_key().public_bytes_raw()
-    if len(raw) == HYBRID_PRIVATE_LEN:
-        pub += MLKEM768PrivateKey.from_seed_bytes(raw[X25519_LEN:]).public_key().public_bytes_raw()
+    if profile is not None:
+        pub += pq.private_key(raw, profile).public_key().public_bytes_raw()
     return pub
 
 
@@ -226,15 +249,20 @@ def check_public(raw: bytes):
         X25519PrivateKey.generate().exchange(X25519PublicKey.from_public_bytes(raw[:X25519_LEN]))
     except ValueError:
         raise LocksmithError("That public key is not usable (low-order point).") from None
-    if len(raw) >= HYBRID_PUBLIC_LEN:
+    profile = pq.BY_RECIPIENT_LEN.get(len(encryption_part(raw)))
+    if profile is not None:
+        if sshkeys.is_rsa_raw(encryption_part(raw)):
+            raise LocksmithError("That public key has an ambiguous recipient encoding.")
         try:
-            MLKEM768PublicKey.from_public_bytes(raw[X25519_LEN:HYBRID_PUBLIC_LEN]).encapsulate()
+            profile.public_key.from_public_bytes(raw[X25519_LEN:profile.recipient_len]).encapsulate()
         except ValueError:
             raise LocksmithError("That public key's post-quantum part is not valid.") from None
-    if len(raw) == SIGNING_PUBLIC_LEN:
+    if can_verify(raw):
+        offset = len(encryption_part(raw))
+        mldsa = MLDSA87PublicKey if profile is pq.ML_KEM_1024 else MLDSA65PublicKey
         try:
-            Ed25519PublicKey.from_public_bytes(raw[HYBRID_PUBLIC_LEN:HYBRID_PUBLIC_LEN + ED25519_LEN])
-            MLDSA65PublicKey.from_public_bytes(raw[HYBRID_PUBLIC_LEN + ED25519_LEN:])
+            Ed25519PublicKey.from_public_bytes(raw[offset:offset + ED25519_LEN])
+            mldsa.from_public_bytes(raw[offset + ED25519_LEN:])
         except ValueError:
             raise LocksmithError("That public key's signing part is not valid.") from None
 
@@ -258,7 +286,7 @@ def decode_public(text: str) -> bytes:
     text = "".join(text.split())
     found = [(size, prefix) for size, prefix in PREFIXES.items() if text.startswith(prefix)]
     if not found:
-        raise LocksmithError("Public keys start with “locksmith1”, “locksmith2” or “locksmith3”.")
+        raise LocksmithError("Locksmith public keys start with “locksmith1” through “locksmith5”.")
     size, prefix = found[0]
     body = text[len(prefix):]
     if len(body) > 4 * (size + 4):
@@ -309,7 +337,7 @@ def _words_check(raw: bytes) -> bytes:
 
 
 def backup_words(raw: bytes) -> list[str]:
-    if len(raw) not in (X25519_LEN, HYBRID_PRIVATE_LEN):
+    if not _valid_private_encoding(raw):
         raise LocksmithError("That private key can't be written as backup words.")
     data = raw + _words_check(raw)
     return [_proquint(int.from_bytes(data[i:i + 2], "big")) for i in range(0, len(data), 2)]
@@ -318,9 +346,8 @@ def backup_words(raw: bytes) -> list[str]:
 def private_from_words(text: str) -> bytes:
     """The raw private key written as backup words, checked against its checksum."""
     words = text.lower().replace("-", " ").split()
-    if len(words) not in ((X25519_LEN + 4) // 2, (HYBRID_PRIVATE_LEN + 4) // 2):
-        raise LocksmithError(f"Backup words come in sets of {(X25519_LEN + 4) // 2} or "
-                             f"{(HYBRID_PRIVATE_LEN + 4) // 2}; this has {len(words)}.")
+    if len(words) not in _WORD_COUNTS:
+        raise LocksmithError(f"Backup words come in sets of 18, 50 or 51. This has {len(words)}.")
     data = bytearray()
     for i, word in enumerate(words, 1):
         n = _unproquint(word)
@@ -330,6 +357,8 @@ def private_from_words(text: str) -> bytes:
     raw, check = bytes(data[:-4]), bytes(data[-4:])
     if not secrets.compare_digest(_words_check(raw), check):
         raise LocksmithError("The words have a typo: their checksum doesn't match.")
+    if not _valid_private_encoding(raw):
+        raise LocksmithError("These words contain an unknown private key profile.")
     return raw
 
 
@@ -339,7 +368,7 @@ PAPER_PREFIX = "LOCKSMITH-ID1:"   # a paper backup's QR code (FORMAT.md §10)
 def paper_qr_text(raw: bytes) -> str:
     """What a paper backup's QR code holds: the backup words' bytes (the raw private key and its
     checksum) in base32, which QR codes store compactly as alphanumeric text."""
-    if len(raw) not in (X25519_LEN, HYBRID_PRIVATE_LEN):
+    if not _valid_private_encoding(raw):
         raise LocksmithError("That private key can't be written on a paper backup.")
     return PAPER_PREFIX + base64.b32encode(raw + _words_check(raw)).decode().rstrip("=")
 
@@ -351,7 +380,7 @@ def is_paper_text(text: str) -> bool:
 def private_from_paper(text: str) -> bytes:
     """The raw private key in a paper backup's QR code, checked against its checksum."""
     body = "".join(text.split())[len(PAPER_PREFIX):].upper()
-    if len(body) not in (-(-(X25519_LEN + 4) * 8 // 5), -(-(HYBRID_PRIVATE_LEN + 4) * 8 // 5)):
+    if not is_paper_text(text) or len(body) not in _PAPER_LENGTHS:
         raise LocksmithError("That QR code is not a complete Locksmith paper backup.")
     try:
         data = base64.b32decode(body + "=" * (-len(body) % 8))
@@ -360,20 +389,22 @@ def private_from_paper(text: str) -> bytes:
     raw, check = data[:-4], data[-4:]
     if not secrets.compare_digest(_words_check(raw), check):
         raise LocksmithError("The paper backup's checksum doesn't match: the code was misread or damaged.")
+    if not _valid_private_encoding(raw):
+        raise LocksmithError("This paper backup contains an unknown private key profile.")
     return raw
 
 
 def identity_shares(raw: bytes, threshold: int, shares: int) -> list[str]:
     """Split a raw private key into Shamir shares that only restore as an identity."""
     from .tools import shamir_split
-    if len(raw) not in (X25519_LEN, HYBRID_PRIVATE_LEN):
+    if not _valid_private_encoding(raw):
         raise LocksmithError("That private key can't be split.")
     return shamir_split(_SHARE_MAGIC + raw, threshold, shares)
 
 
 def is_identity_secret(secret: bytes) -> bool:
     """True for a secret recovered from identity shares (see ``identity_shares``)."""
-    return secret.startswith(_SHARE_MAGIC) and len(secret) - len(_SHARE_MAGIC) in (X25519_LEN, HYBRID_PRIVATE_LEN)
+    return secret.startswith(_SHARE_MAGIC) and _valid_private_encoding(secret[len(_SHARE_MAGIC):])
 
 
 def private_from_shares(texts: list[str]) -> bytes:
@@ -422,13 +453,16 @@ class Identity:
 
     @property
     def verify_raw(self) -> bytes | None:
-        if not self.verify or not self.is_post_quantum:
+        if not isinstance(self.verify, str):
+            return None
+        profile = kem_profile(self.public_raw)
+        if profile is None:
             return None
         try:
             raw = base64.b64decode(self.verify, validate=True)
         except (ValueError, binascii.Error):
             return None
-        return raw if len(raw) == VERIFY_LEN else None
+        return raw if len(raw) == (VERIFY_87_LEN if profile is pq.ML_KEM_1024 else VERIFY_LEN) else None
 
     @property
     def key_raw(self) -> bytes:
@@ -483,7 +517,7 @@ class Identity:
             raise LocksmithError(f"“{self.name}” has no private key.")
         self._check_pair(raw)
         self.pair_checked = True
-        if len(raw) == HYBRID_PRIVATE_LEN:
+        if len(raw) != X25519_LEN:
             self.verify = base64.b64encode(verify_key(raw)).decode()   # refresh the cache
         return raw
 
@@ -619,7 +653,7 @@ def _from_dict(cls, data):
             raise TypeError
         if not isinstance(obj.verify, str) or obj.verify_raw is None:
             obj.verify = None   # only a cache: a bad one is dropped, not a reason to reject the identity
-        if len(decode_public(obj.public)) == SIGNING_PUBLIC_LEN:
+        if can_verify(decode_public(obj.public)):
             raise TypeError     # an identity's stored public key is its encryption key
     when = obj.created if cls is Identity else obj.added
     if isinstance(when, bool) or not isinstance(when, int):
@@ -738,10 +772,11 @@ class KeyStore:
             self._revision = hashlib.sha256(encoded).digest()
 
     @_transaction
-    def generate(self, name: str, passphrase: str | None = None, post_quantum: bool = True) -> Identity:
+    def generate(self, name: str, passphrase: str | None = None, post_quantum: bool = True,
+                 *, kem: pq.Kem = pq.ML_KEM_768) -> Identity:
         raw = X25519PrivateKey.generate().private_bytes_raw()
         if post_quantum:
-            raw += MLKEM768PrivateKey.generate().private_bytes_raw()  # the 64-byte seed
+            raw += secrets.token_bytes(pq.SEED_LEN) + kem.tag
         ident = Identity(name=name.strip() or "My key", public=encode_public(public_from_private(raw)),
                          created=int(time.time()))
         self._store_private(ident, raw, passphrase)
@@ -764,7 +799,7 @@ class KeyStore:
         if ident.is_post_quantum:
             return ident
         was_locked, was_sealed = ident.is_locked, ident.is_sealed
-        raw = ident.private_raw(passphrase) + MLKEM768PrivateKey.generate().private_bytes_raw()
+        raw = ident.private_raw(passphrase) + secrets.token_bytes(pq.SEED_LEN)
         # A fresh copy with no stored key, so nothing of the old one is left beside the new. If the TPM
         # refuses the new seal or the save fails, @_transaction keeps the identity as it was.
         new = replace(ident, public=encode_public(public_from_private(raw)),
@@ -834,7 +869,7 @@ class KeyStore:
 
     @staticmethod
     def _remember_verify(ident: Identity, raw: bytes):
-        if len(raw) == HYBRID_PRIVATE_LEN:
+        if len(raw) != X25519_LEN:
             ident.verify = base64.b64encode(verify_key(raw)).decode()
 
     @staticmethod

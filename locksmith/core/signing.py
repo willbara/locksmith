@@ -1,14 +1,13 @@
-"""Detached Locksmith signatures (docs/FORMAT.md §14): Ed25519 and ML-DSA-65 together.
+"""Detached Locksmith signatures (docs/FORMAT.md §14): Ed25519 and ML-DSA together.
 
 A signature file holds::
 
-    "LOCKSIG" 0x01 || alg (u8 = 1) || created (u64) || key_id (32) || clen (u16) || comment
-                   || Ed25519 signature (64) || ML-DSA-65 signature (3309)
+    "LOCKSIG" 0x01 || alg (u8) || created (u64) || key_id (32) || clen (u16) || comment
+                   || Ed25519 signature (64) || ML-DSA signature (3309 or 4627)
 
 Both parts sign ``LABEL || "sig/file" || 0x00 || head || SHA-512(file)``, where ``head`` is
-everything before the signatures. ``key_id`` is the SHA-256 of the signer's locksmith3
-key, so each part is bound to the whole key, and both must verify. Only a locksmith3 key
-verifies a signature: the key, never the signature, decides the algorithm.
+everything before the signatures. ``key_id`` is the SHA-256 of the signer's full public
+key, so each part is bound to the whole key, and both must verify.
 
 A valid signature shows the file was signed with that key, nothing more: whose key it is
 is what the contact's fingerprint check settles.
@@ -32,23 +31,27 @@ from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey, MLDSA87PublicKey
 
-from . import keys
+from . import keys, pq
 from .errors import CorruptedError, LocksmithError
 from .tools import hash_file, read_text
 
 MAGIC = b"LOCKSIG\x01"
 ALG_ED25519_MLDSA65 = 1
+ALG_ED25519_MLDSA87 = 3
 LABEL = b"locksmith/v1/"
 CONTEXT = LABEL + b"sig"              # ML-DSA context string
 PURPOSE = LABEL + b"sig/file\x00"
 ED_LEN, ML_LEN = 64, 3309
+ML_87_LEN = 4627
+_ML_LENGTHS = {ALG_ED25519_MLDSA65: ML_LEN, ALG_ED25519_MLDSA87: ML_87_LEN}
 HEAD = struct.Struct(">8sBQ32sH")     # magic, alg, created, key_id, clen
 MAX_COMMENT = 1024
 MAX_TEXT = 16 << 10
 EXTENSION = ".lsig"
 LOCKED_LEN = HEAD.size + ED_LEN + ML_LEN   # a signed file's signature: no comment
+MAX_LOCKED_LEN = HEAD.size + ED_LEN + ML_87_LEN
 LOCKED_LABEL = b"locksmith/v2/"
 LOCKED_PURPOSE = LOCKED_LABEL + b"sig/locked\x00"
 LOCKED_CONTEXT = LOCKED_LABEL + b"sig"
@@ -68,7 +71,7 @@ class SignatureError(CorruptedError):
 @dataclass
 class LockedSignature:
     """A signed file's signer, as far as the reader's saved keys can tell."""
-    key: bytes | None   # the signer's locksmith3 key, or None when it isn't one of the saved keys
+    key: bytes | None   # the signer's full key, or None when it isn't one of the saved keys
     fingerprint: str
     created: int        # the signer's claim
 
@@ -94,7 +97,7 @@ class Signature:
 
 @dataclass
 class Verified:
-    key: bytes          # the signer's raw locksmith3 key
+    key: bytes          # the signer's full raw key
     fingerprint: str
     comment: str
     created: int        # the signer's claim
@@ -119,13 +122,18 @@ def _message(head: bytes, digest: bytes) -> bytes:
 
 
 def _verify_parts(raw: bytes, sig_ed: bytes, sig_ml: bytes, message: bytes, context: bytes = CONTEXT):
-    """Raises InvalidSignature unless both parts verify with the locksmith3 key ``raw``."""
+    """Raises InvalidSignature unless both parts verify with the supplied public key."""
     if not keys.can_verify(raw):
         raise InvalidSignature
-    ed = raw[keys.HYBRID_PUBLIC_LEN:keys.HYBRID_PUBLIC_LEN + keys.ED25519_LEN]
+    offset = len(keys.encryption_part(raw))
+    ed = raw[offset:offset + keys.ED25519_LEN]
     Ed25519PublicKey.from_public_bytes(ed).verify(sig_ed, message)
-    MLDSA65PublicKey.from_public_bytes(raw[keys.HYBRID_PUBLIC_LEN + keys.ED25519_LEN:]).verify(
-        sig_ml, message, context)
+    impl = MLDSA87PublicKey if _algorithm(raw) == ALG_ED25519_MLDSA87 else MLDSA65PublicKey
+    impl.from_public_bytes(raw[offset + keys.ED25519_LEN:]).verify(sig_ml, message, context)
+
+
+def _algorithm(public: bytes) -> int:
+    return ALG_ED25519_MLDSA87 if keys.kem_profile(public) is pq.ML_KEM_1024 else ALG_ED25519_MLDSA65
 
 
 def check_signer(private: bytes):
@@ -134,7 +142,7 @@ def check_signer(private: bytes):
 
 
 def public_key(private: bytes) -> bytes:
-    """The locksmith3 raw public key of a hybrid private key."""
+    """The complete raw public key of a hybrid private key."""
     return keys.public_from_private(private) + keys.verify_key(private)
 
 
@@ -151,7 +159,7 @@ def sign_file(path: Path, private: bytes, comment: str = "", created: int | None
     public = public_key(private)
     c = check_comment(comment)
     created = int(time.time()) if created is None else created
-    head = HEAD.pack(MAGIC, ALG_ED25519_MLDSA65, created, key_id(public), len(c)) + c
+    head = HEAD.pack(MAGIC, _algorithm(public), created, key_id(public), len(c)) + c
     message = _message(head, bytes.fromhex(hash_file(path, "sha512", progress, cancel)))
     sig_ed, sig_ml = ed.sign(message), ml.sign(message, CONTEXT)
     try:
@@ -181,10 +189,11 @@ def parse_blob(blob: bytes) -> Signature:
             raise LocksmithError("This signature was made by a newer version of Locksmith.")
         raise LocksmithError(_BAD)
     _, alg, created, kid, clen = HEAD.unpack_from(blob)
-    if alg != ALG_ED25519_MLDSA65:
+    ml_len = _ML_LENGTHS.get(alg)
+    if ml_len is None:
         raise LocksmithError("This signature uses an algorithm Locksmith doesn't know.")
     end = HEAD.size + clen
-    if clen > MAX_COMMENT or len(blob) != end + ED_LEN + ML_LEN:
+    if clen > MAX_COMMENT or len(blob) != end + ED_LEN + ml_len:
         raise LocksmithError(_BAD)
     try:
         comment = blob[HEAD.size:end].decode("utf-8")
@@ -230,7 +239,7 @@ def sign_locked(private: bytes, fixed: bytes, content_digest: bytes, created: in
     ed, ml = keys.signing_keys(private)
     public = public_key(private)
     created = int(time.time()) if created is None else created
-    head = HEAD.pack(MAGIC, ALG_ED25519_MLDSA65, created, key_id(public), 0)
+    head = HEAD.pack(MAGIC, _algorithm(public), created, key_id(public), 0)
     message = _locked_message(head, fixed, content_digest)
     sig_ed, sig_ml = ed.sign(message), ml.sign(message, LOCKED_CONTEXT)
     try:
@@ -246,7 +255,7 @@ def check_locked(blob: bytes, fixed: bytes, content_digest: bytes, candidates: I
     invalid = SignatureError("This file's signature is invalid: the file was changed after it was signed, by "
                              "someone who could open it, or the signature is damaged. Nothing was saved or "
                              "shown.")
-    if len(blob) != LOCKED_LEN:
+    if len(blob) not in (LOCKED_LEN, MAX_LOCKED_LEN):
         raise invalid
     try:
         sig = parse_blob(blob)

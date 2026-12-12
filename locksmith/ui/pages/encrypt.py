@@ -5,10 +5,9 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QGridLayout, QVBoxLayout, QWidget
 
-from ...core import age, compress, engine, kdf, parity, sshkeys, tools
+from ...core import age, compress, engine, kdf, keys, parity, pq, sshkeys, tools
 from ...core.ciphers import SUITES
 from ...core.engine import EncryptOptions
-from ...core.keys import HYBRID_PUBLIC_LEN
 from ...core.osutil import is_link, shared_volumes_allowed
 from .. import dialogs
 from ..settings import settings
@@ -355,8 +354,8 @@ class EncryptPage(Page):
                 "Keyfile without a password", "Use a randomly generated keyfile. File length does not prove "
                 "randomness, and each guess does not require a new password derivation.", ok="Continue"):
             return
-        if any(len(r) == HYBRID_PUBLIC_LEN for r in opts.recipients) and (opts.password or opts.keyfile or
-                any(len(r) != HYBRID_PUBLIC_LEN for r in opts.recipients)) and not dialogs.confirm(
+        profiles = {keys.kem_profile(r) for r in opts.recipients}
+        if profiles - {None} and (opts.password or opts.keyfile or None in profiles) and not dialogs.confirm(
                 "Alternative ways to open this file", "A password, keyfile or classical recipient slot can open "
                 "the same contents without breaking the post-quantum recipient key.", ok="Continue"):
             return
@@ -431,7 +430,10 @@ class EncryptPage(Page):
         if opts.hide_recipients:
             return ("age files can't hide the number of recipients. Turn that off, or choose the Locksmith "
                     "format.")
-        if len({len(r) == 1216 for r in opts.recipients}) > 1:
+        profiles = {keys.kem_profile(r) for r in opts.recipients}
+        if pq.ML_KEM_1024 in profiles:
+            return "ML-KEM-1024 recipients require the Locksmith file format."
+        if pq.ML_KEM_768 in profiles and None in profiles:
             return ("age doesn't mix post-quantum and classical recipients in one file: it would be only as strong "
                     "as the classical ones. Choose one kind, or the Locksmith format.")
         return None

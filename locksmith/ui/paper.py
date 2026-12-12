@@ -13,7 +13,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QMarginsF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPageLayout, QPageSize, QPainter, QPdfWriter, QPen
 
 from .. import __version__
-from ..core import keys
+from ..core import keys, pq
 from .theme import font
 
 DPI = 300
@@ -40,8 +40,8 @@ def paint_page(p: QPainter, width: int, height: int, ident_name: str, fingerprin
     y += _text(p, QRectF(margin, y, inner, 200 * u), "Locksmith identity backup", 70 * u, QFont.Weight.DemiBold)
     y += 20 * u
     when = time.strftime("%d %B %Y", time.localtime(created))
-    kind = "post-quantum (X25519 + ML-KEM-768, signs files)" if len(raw) == keys.HYBRID_PRIVATE_LEN else \
-        "classical (X25519)"
+    profile = pq.private_profile(raw)
+    kind = f"X25519 + {profile.label}, signs files" if profile else "classical (X25519)"
     for line in (f"Identity: {ident_name}", f"Fingerprint: {fingerprint}", f"Created: {when}   ·   Kind: {kind}"):
         y += _text(p, QRectF(margin, y, inner, 120 * u), line, 40 * u) + 8 * u
     y += 30 * u

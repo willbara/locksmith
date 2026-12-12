@@ -284,6 +284,11 @@ def encode_public(raw: bytes) -> str:
 
 def decode_public(text: str) -> bytes:
     text = "".join(text.split())
+    return _decode_public(text)
+
+
+@functools.lru_cache(maxsize=256)
+def _decode_public(text: str) -> bytes:
     found = [(size, prefix) for size, prefix in PREFIXES.items() if text.startswith(prefix)]
     if not found:
         raise LocksmithError("Locksmith public keys start with “locksmith1” through “locksmith5”.")
@@ -292,7 +297,7 @@ def decode_public(text: str) -> bytes:
     if len(body) > 4 * (size + 4):
         raise LocksmithError("That public key is not valid.")
     try:
-        blob = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+        blob = base64.b64decode(body + "=" * (-len(body) % 4), altchars=b"-_", validate=True)
     except (ValueError, binascii.Error):
         raise LocksmithError("That public key is not valid.") from None
     raw, check = blob[:size], blob[size:]
@@ -527,6 +532,8 @@ class Identity:
             kdf_name, params = lk["kdf"], lk["p"]
         except (KeyError, TypeError, ValueError, binascii.Error):
             raise LocksmithError(f"The protected key of “{self.name}” is damaged.") from None
+        if len(salt) != kdf.SALT_LEN or len(nonce) != 12 or len(ct) - 16 not in pq.PRIVATE_SIZES:
+            raise LocksmithError(f"The protected key of “{self.name}” is damaged.")
         kdf.validate(kdf_name, params)
         kdf.check_budget([{'kdf': kdf_name, 'params': params}], ())
         # NFC first; fall back to the raw bytes in case a key was protected before
@@ -726,7 +733,14 @@ class KeyStore:
                 raise ValueError
         except (ValueError, UnicodeDecodeError, RecursionError):
             backup = self.path.with_name(f"keys.json.unreadable-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}")
-            write_secret_file(backup, raw)
+            try:
+                write_secret_file(backup, raw)
+            except OSError as e:
+                # Clear the revision, so save won't replace the original without a backup.
+                self._revision = None
+                self.problem = (f"Your key file is unreadable and its backup could not be saved "
+                                f"({e.strerror or e}). The original is still at {self.path}.")
+                return
             self.problem = (f"Your key file could not be read. A copy was kept at {backup}. "
                             "New keys will be saved to a fresh file.")
             return

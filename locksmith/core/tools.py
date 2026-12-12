@@ -254,11 +254,16 @@ def open_regular(path: Path) -> BinaryIO:
     """Open a regular file for reading, following links. Anything else (a FIFO, a device)
     is refused: opening a FIFO would block forever and a device can read without end.
     O_NONBLOCK makes the open itself return at once, before the type is checked."""
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
-        raise LocksmithError(f"{Path(path).name} is not a regular file.")
-    return os.fdopen(fd, "rb")
+    def opener(name, flags):
+        fd = os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise LocksmithError(f"{path.name} is not a regular file.")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+    return open(path, "rb", opener=opener)
 
 
 def read_text(path: Path, limit: int, what: str) -> str:
@@ -715,12 +720,15 @@ def covered_by(path: Path, inputs: list[Path]) -> bool:
 
 # ── split / join ─────────────────────────────────────────────────────────────
 
-def split_file(path: Path, part_size: int, out_dir: Path | None = None) -> list[Path]:
+def split_file(path: Path, part_size: int, out_dir: Path | None = None,
+               cancel: threading.Event | None = None) -> list[Path]:
+    if type(part_size) is not int or part_size <= 0:
+        raise LocksmithError("The part size must be a positive whole number of bytes.")
     path = Path(path)
     out_dir = Path(out_dir) if out_dir else path.parent
     parts = []
     try:
-        with open(path, "rb") as f:
+        with open_regular(path) as f:
             n = 1
             while block := f.read(min(part_size, 4 << 20)):
                 part = out_dir / f"{path.name}.part{n:03d}"
@@ -729,6 +737,8 @@ def split_file(path: Path, part_size: int, out_dir: Path | None = None) -> list[
                 with os.fdopen(fd, "wb") as out:
                     left = part_size
                     while block:   # in pieces: a part can be 2 GB
+                        if cancel is not None and cancel.is_set():
+                            raise CancelledError()
                         out.write(block)
                         left -= len(block)
                         block = f.read(min(left, 4 << 20))
@@ -750,7 +760,8 @@ def _part_number(p: Path) -> float:
     return int(m[2]) if m else float("inf")
 
 
-def join_parts(parts: list[Path], out_dir: Path | None = None) -> Path:
+def join_parts(parts: list[Path], out_dir: Path | None = None,
+               cancel: threading.Event | None = None) -> Path:
     parts = sorted((Path(p) for p in parts), key=_part_number)
     if not parts:
         raise LocksmithError("Choose the parts to join.")
@@ -780,8 +791,10 @@ def join_parts(parts: list[Path], out_dir: Path | None = None) -> Path:
     try:
         with os.fdopen(open_new(tmp), "wb") as out:
             for p in parts:
-                with open(p, "rb") as f:
+                with open_regular(p) as f:
                     while block := f.read(4 << 20):
+                        if cancel is not None and cancel.is_set():
+                            raise CancelledError()
                         out.write(block)
             out.flush()
             os.fsync(out.fileno())
@@ -798,7 +811,7 @@ def _check_joinable(first: Path) -> int:
     """Join only rebuilds what Split makes: encrypted Locksmith or age files (binary or armored).
     Joining any file would let someone send a program in marked parts and have it rebuilt without
     its Mark of the Web, past SmartScreen. Returns the kind (an index into ENCRYPTED_SUFFIXES)."""
-    with open(first, "rb") as f:
+    with open_regular(first) as f:
         kind = encrypted_kind(f.read(64))
     if kind is None:
         raise LocksmithError("These parts don't make up a Locksmith or age file. Join only puts encrypted files "

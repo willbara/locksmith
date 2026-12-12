@@ -114,15 +114,16 @@ def snapshot(path, cancel=None):
                 with open_regular(path) as f, os.fdopen(open_new(tmp), 'wb') as out:
                     if expected is not None and os.fstat(f.fileno()).st_size != expected[0]:
                         raise LocksmithError('Output changed since encryption; nothing was shared.')
-                    seen = Receipt()
+                    seen = Receipt() if expected is not None else None
                     while block := f.read(1 << 20):
                         if cancel is not None and cancel.is_set():
                             raise CancelledError()
-                        seen.update(block)
-                        if expected is not None and seen.size > expected[0]:
-                            break
+                        if seen is not None:
+                            seen.update(block)
+                            if seen.size > expected[0]:
+                                break
                         out.write(block)
-                    if expected is not None and (seen.size, seen.digest.digest()) != expected:
+                    if seen is not None and (seen.size, seen.digest.digest()) != expected:
                         raise LocksmithError('Output changed since encryption; nothing was shared.')
                 if expected is None:
                     check_structure(tmp, cancel)   # the copy that is handed off, which can't change

@@ -211,7 +211,7 @@ class SharePage(Page):
         def split(r, c):
             folder, path = sharecopy.snapshot(f, c)
             with folder, shared_volumes_allowed():   # parts of an encrypted file
-                return tools.split_file(path, size, out_dir=f.parent)
+                return tools.split_file(path, size, out_dir=f.parent, cancel=c)
         run_task(split,
                  lambda parts: (toast(f"Split into {len(parts)} parts", "scissors"), reveal(parts[0])),
                  lambda m, k: dialogs.error(m), parent=self)
@@ -222,7 +222,7 @@ class SharePage(Page):
             return
         def join(r, c):
             with shared_volumes_allowed():   # beside its parts: nothing goes anywhere they are not already
-                return tools.join_parts([Path(p) for p in paths])
+                return tools.join_parts([Path(p) for p in paths], cancel=c)
         run_task(join,
                  lambda out: (toast(f"Joined into {out.name}", "link"), self.set_file(str(out))),
                  lambda m, k: dialogs.error(m), parent=self)

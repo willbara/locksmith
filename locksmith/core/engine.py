@@ -251,8 +251,10 @@ def _password_bytes(password: str | None) -> bytes:
 
 
 def hash_keyfile(path: str) -> bytes:
+    from .tools import open_regular
+
     h = hashlib.sha512()
-    with open(path, "rb") as f:
+    with open_regular(Path(path)) as f:
         while block := f.read(1 << 20):
             h.update(block)
     return h.digest()
@@ -368,12 +370,14 @@ def validate_options(opts: EncryptOptions):
 def _check_keyfile(password: str | None, keyfile: str | None):
     if keyfile:
         try:
-            size = os.path.getsize(keyfile)
+            info = os.stat(keyfile)
         except OSError as e:
             raise LocksmithError(f"Cannot read the keyfile: {e.strerror}") from e
-        if size == 0:
+        if not stat.S_ISREG(info.st_mode):
+            raise LocksmithError("The keyfile must be a regular file.")
+        if info.st_size == 0:
             raise LocksmithError("The keyfile is empty, so it adds no secret.")
-        if not password and size < MIN_KEYFILE_ONLY:
+        if not password and info.st_size < MIN_KEYFILE_ONLY:
             raise LocksmithError(f"A keyfile used without a password must be at least "
                                  f"{MIN_KEYFILE_ONLY} bytes of random data.")
 

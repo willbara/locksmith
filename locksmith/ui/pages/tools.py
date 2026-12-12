@@ -103,7 +103,11 @@ class ToolsPage(Page):
             t.toggled.connect(self._generate)
             c.add(t)
         self.add(c)
-        self._generate()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self.gen_len_label.text():
+            self._generate()
 
     def _gen_mode(self, i):
         for t in self.gen_opts.values():

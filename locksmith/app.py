@@ -45,25 +45,41 @@ def instance_address() -> tuple[str, bytes] | None:
     import re
     import secrets
 
+    from .core.errors import LocksmithError
     from .core.keys import config_dir
-    from .core.osutil import open_new
+    from .core.osutil import open_new, rename_new, temp_path
+    from .core.tools import open_regular
+
     folder = config_dir()
     path = folder / "instance"
+    tmp = None
     try:
-        fd = open_new(path)
-    except FileExistsError:
         try:
-            token = path.read_text(encoding="ascii").strip()
-        except (OSError, UnicodeDecodeError):
-            return None
-        if not re.fullmatch(r"[0-9a-f]{32}", token):
-            return None
-    except OSError:
+            with open_regular(path) as f:
+                token = f.read(65).decode("ascii").strip()
+        except FileNotFoundError:
+            # Publish a complete token before another launch can read it.
+            candidate = temp_path(folder)
+            fd = open_new(candidate)
+            tmp = candidate
+            token = secrets.token_hex(16)
+            with os.fdopen(fd, "w", encoding="ascii") as f:
+                f.write(token)
+            try:
+                rename_new(tmp, path)
+            except FileExistsError:
+                with open_regular(path) as f:
+                    token = f.read(65).decode("ascii").strip()
+    except (OSError, UnicodeDecodeError, LocksmithError):
         return None
-    else:
-        token = secrets.token_hex(16)
-        with os.fdopen(fd, "w", encoding="ascii") as f:
-            f.write(token)
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    if not re.fullmatch(r"[0-9a-f]{32}", token):
+        return None
     # Other users can list pipe names, so the name is a hash: the token stays secret. The hash also keeps
     # the sockets of two config folders apart in the one runtime folder.
     name = "locksmith-" + hashlib.sha256(token.encode()).hexdigest()[:32]
@@ -174,6 +190,10 @@ def main() -> int:
     # Before anything touches a secret: keep process memory from leaving the process.
     from .hardening import harden
     harden()
+    paths, encrypt = command_line(sys.argv[1:])
+    where = instance_address()
+    if where and hand_over(where, paths, encrypt):
+        return 0
 
     linux = sys.platform.startswith("linux")
     if linux:
@@ -225,11 +245,6 @@ def main() -> int:
     app.applicationStateChanged.connect(
         lambda state: state == Qt.ApplicationState.ApplicationActive and theme.mode == "system"
         and theme.refresh_system())
-
-    paths, encrypt = command_line(sys.argv[1:])
-    where = instance_address()
-    if where and hand_over(where, paths, encrypt):
-        return 0   # the running Locksmith opens them: one copy at a time keeps keys.json whole
 
     class Handover(QObject):
         received = Signal(list, bool)   # emitted from the listening thread, delivered on this one

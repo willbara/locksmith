@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QVBoxLayout, QWidget
 
 from .. import __version__
 from ..core import age, scratch
@@ -11,12 +11,7 @@ from ..core.engine import is_encrypted_name, looks_encrypted
 from ..core.keys import KeyStore
 from . import dialogs
 from .lock import Locker
-from .pages.decrypt import DecryptPage
 from .pages.encrypt import EncryptPage
-from .pages.keys import KeysPage
-from .pages.settings_page import SettingsPage
-from .pages.share import SharePage
-from .pages.tools import ToolsPage
 from .settings import settings
 from .theme import app_icon
 from .widgets import AnimatedStack, Sidebar, Toaster, clear_clipboard_secret
@@ -52,24 +47,20 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
 
         self.encrypt = EncryptPage(self.store)
-        self.decrypt = DecryptPage(self.store)
-        self.share = SharePage(self.store)
-        self.keys = KeysPage(self.store)
-        self.tools = ToolsPage(self.store)
-        self.settings_page = SettingsPage(self._defaults_changed)
-        for page in (self.encrypt, self.decrypt, self.share, self.keys, self.tools, self.settings_page):
-            self.stack.addWidget(page)
+        self._pages = {0: self.encrypt}
+        self.stack.addWidget(self.encrypt)
+        for _ in range(5):
+            host = QWidget()
+            QVBoxLayout(host).setContentsMargins(0, 0, 0, 0)
+            self.stack.addWidget(host)
 
         self.sidebar.changed.connect(self._navigate)
         self.encrypt.share_requested.connect(self._share_file)
         self.encrypt.keys_requested.connect(lambda: self.sidebar.select(3))
-        self.keys.changed.connect(self._keys_changed)
-        self._keys_changed()
 
         self.toaster = Toaster(root)
         dialogs.set_host(root)
         self.locker = Locker(self, root, settings["auto_lock"])
-        self.settings_page.lock_changed = self.locker.set_minutes
         self.setAcceptDrops(True)
         QTimer.singleShot(0, self, lambda: self.sidebar.select(0, animate=False))
         if open_paths:
@@ -78,17 +69,70 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(400, self, lambda: dialogs.error(self.store.problem, "Problem loading your keys"))
 
     def _navigate(self, i):
-        self.stack.switch_to(i)
-        if self.stack.currentWidget() is self.share:
+        if i == 2 and i in self._pages:
             self.share.reload()
+        self._page(i)
+        self.stack.switch_to(i)
+
+    def _page(self, i):
+        if i in self._pages:
+            return self._pages[i]
+        if i == 1:
+            from .pages.decrypt import DecryptPage
+            page = DecryptPage(self.store)
+        elif i == 2:
+            from .pages.share import SharePage
+            page = SharePage(self.store)
+            page.reload()
+        elif i == 3:
+            from .pages.keys import KeysPage
+            page = KeysPage(self.store)
+            page.changed.connect(self._keys_changed)
+        elif i == 4:
+            from .pages.tools import ToolsPage
+            page = ToolsPage(self.store)
+        elif i == 5:
+            from .pages.settings_page import SettingsPage
+            page = SettingsPage(self._defaults_changed)
+            page.lock_changed = self.locker.set_minutes
+            page.show_key_protection(self.store)
+        else:
+            raise IndexError(i)
+        self._pages[i] = page
+        self.stack.widget(i).layout().addWidget(page)
+        return page
+
+    @property
+    def decrypt(self):
+        return self._page(1)
+
+    @property
+    def share(self):
+        return self._page(2)
+
+    @property
+    def keys(self):
+        return self._page(3)
+
+    @property
+    def tools(self):
+        return self._page(4)
+
+    @property
+    def settings_page(self):
+        return self._page(5)
 
     def _keys_changed(self):
         self.encrypt.recipients.reload()
-        self.decrypt.reload_identities()
-        self.share.reload()
-        self.tools.reload()
         self.encrypt.reload_signers()
-        self.settings_page.show_key_protection(self.store)
+        if 1 in self._pages:
+            self.decrypt.reload_identities()
+        if 2 in self._pages:
+            self.share.reload()
+        if 4 in self._pages:
+            self.tools.reload()
+        if 5 in self._pages:
+            self.settings_page.show_key_protection(self.store)
 
     def _share_file(self, path):
         self.share.set_file(path)
@@ -106,8 +150,9 @@ class MainWindow(QMainWindow):
 
     def open_paths(self, paths: list[str], encrypt: bool = False):
         """Route dropped or command-line paths to Encrypt or Decrypt (all to Encrypt with ``encrypt``)."""
-        enc = [p for p in paths if encrypt or not self._is_encrypted(p)]
-        dec = [p for p in paths if not encrypt and self._is_encrypted(p)]
+        enc, dec = [], []
+        for path in paths:
+            (dec if not encrypt and self._is_encrypted(path) else enc).append(path)
         if dec:
             self.decrypt.add_paths(dec)
         if enc:

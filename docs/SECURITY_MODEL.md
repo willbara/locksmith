@@ -19,8 +19,9 @@ the format of Cryptor 1.x, the former name of the app. Locksmith does not read C
     repeated per candidate keyfile. Use a generated random keyfile; length does not establish entropy.
     All slots are alternatives: a classical slot or guessable password can bypass a hybrid slot.
   - A classical recipient slot uses an ephemeral X25519 exchange and HKDF.
-  - A hybrid slot also encapsulates to the ML-KEM-768 key of the recipient. Its key comes from the two
-    shared secrets and the transcript. Thus an attacker must break both X25519 and ML-KEM-768.
+  - A hybrid slot also encapsulates to the recipient's ML-KEM-768 or ML-KEM-1024 key. Its key comes
+    from the two shared secrets and the transcript. Recovering it from the slot requires breaking
+    both X25519 and its ML-KEM parameter set.
 - **Key commitment:** HKDF-SHA512 derives the layer keys, the metadata key and a key commitment from
   the DEK. The commitment also covers the fixed header (cipher, chunk size, nonce prefix, salt and
   metadata). If a person changes one of these, the file does not open. A slot opens only when its key
@@ -31,7 +32,7 @@ the format of Cryptor 1.x, the former name of the app. Locksmith does not read C
   without encryption of the data again.
 - **Metadata:** the file name, size, type, compression method and note are in an encrypted metadata
   blob. Locksmith pads this blob, so its length shows little about the name and the note.
-- **Signatures:** you can sign a file (Encrypt → Sign as). The Ed25519 + ML-DSA-65 signature is inside
+- **Signatures:** you can sign a file (Encrypt → Sign as). The Ed25519 + ML-DSA signature is inside
   the encryption, after the content. It covers the fixed header and the content, but not the key slots.
   If the signature of a file is not valid, Locksmith refuses the file and writes none of it.
 - **Output:** Locksmith writes the output to a temporary file. It moves the file to its location only

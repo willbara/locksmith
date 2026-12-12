@@ -22,6 +22,7 @@
 ## Privacy
 
 - **Defaults:** Padmé size padding, decoy recipient slots and padded metadata are on by default.
+  Fresh desktop settings leave compression off to reduce size leakage. Saved settings keep their choice.
 - **Size padding:** Padmé, a block size, or the next power of two. Padding hides the size fully only
   when compression is off ([SECURITY_MODEL.md](SECURITY_MODEL.md)).
 - **Decoy slots:** decoy recipient slots hide the approximate number of recipients
@@ -40,8 +41,10 @@
 
 - **Identities and contacts:** identities are your key pairs. Contacts are the public keys of other
   people.
-- **Post-quantum:** new identities are hybrid post-quantum keys (X25519 + ML-KEM-768). They can sign
-  files (Ed25519 + ML-DSA-65). You can upgrade an older classical identity.
+- **Post-quantum:** Keys → New identity offers X25519 + ML-KEM-768 with Ed25519 + ML-DSA-65
+  by default, or X25519 + ML-KEM-1024 with Ed25519 + ML-DSA-87. The latter needs Locksmith 5.2
+  or later to read its keys, recipient slots and signatures. Use the default profile for age. You can upgrade an older
+  classical identity to the default profile.
 - **Protection:** you can protect an identity with a passphrase, or seal it to the TPM of the
   computer.
 - **Backups:** you can export an identity as a backup file, as backup words, as Shamir shares, or as a

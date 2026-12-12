@@ -77,7 +77,10 @@ KEK    = HKDF(ikm, 32, salt, LABEL || "pw" || ("+keyfile" if kf else ""))
 Limits a reader enforces before deriving anything: Argon2id `m` ≤ 2,097,152 (2 GiB), `t` ≤ 16,
 `p` ≤ 16 and `m` ≥ 8·`p`; scrypt `n` a power of two up to 2^21, `r` ≤ 16, `p` ≤ 4 and 128·`r`·`n` ≤ 2 GiB;
 PBKDF2 `i` ≤ 20,000,000. A reader tries at most 4 password slots per file. A writer that uses only a
-keyfile must use one of at least 32 bytes.
+keyfile must use one of at least 32 bytes. Since Locksmith 5.2, new keyfile-only slots use
+PBKDF2-SHA512 with `i = 1`. The KDF input is the public empty string, so the KDF can be
+precomputed once per file regardless of the keyfile. The keyfile should contain random bytes.
+When there is a password, the selected KDF and preset determine its cost.
 
 ### Classical recipient slot, `t = "x25519"`
 
@@ -102,6 +105,14 @@ KEK        = HKDF(ss_m || ss_x, 32, salt = transcript, LABEL || "x25519-mlkem768
 ```
 
 The KEK stays secret unless both X25519 and ML-KEM-768 are broken.
+
+### Hybrid post-quantum recipient slot, `t = "x25519-mlkem1024"`
+
+Version 2 files from Locksmith 5.2 can use ML-KEM-1024. The public key is the 32-byte X25519
+key followed by the 1568-byte ML-KEM-1024 public key. `kct` is the 1568-byte ML-KEM-1024
+ciphertext, base64 encoded. Use the same transcript and input order as the ML-KEM-768 slot,
+with HKDF label `LABEL || "x25519-mlkem1024"` and wrap AAD `LABEL || "slot/x25519-mlkem1024"`.
+Older readers refuse files containing this slot type, including files with additional compatible slots.
 
 ### SSH Ed25519 recipients
 
@@ -139,7 +150,7 @@ this slot type and refuse the whole file, whatever else could open it.
 
 A writer may add recipient slots for keys that are generated and immediately discarded, wrapping a
 random value, to hide how many recipients there are. Since Locksmith 5, each kind of recipient slot
-(`x25519`, hybrid, and `ssh-rsa` of one ciphertext size) is rounded up on its own to 8, 16, 32 or
+(`x25519`, each hybrid slot type, and `ssh-rsa` of one ciphertext size) is rounded up on its own to 8, 16, 32 or
 64, the largest kind first, and a kind that no longer fits within the 64-slot limit gets as many
 decoys as there is room for. The file then shows which kinds of recipient it has. For each kind, it
 shows a range: 1 to 8, 9 to 16, 17 to 32 or 33 to 64. Near the 64-slot limit, a kind that gets
@@ -261,10 +272,13 @@ hold:
 | `created` | when the file was encrypted (Unix seconds), omitted when metadata is stripped |
 | `items`   | number of items in a bundle |
 | `note`    | the sender's free text. Only a valid signature (section 15) vouches for it |
+| `signed`  | boolean. When present, the signature frames must agree with this value |
 | `to`      | the signer's intended recipients, in signed files only (see below) |
 | `pad`     | spaces only. Readers ignore it |
 
-Readers ignore unknown fields and fields of the wrong type.
+Readers ignore unknown fields and fields of the wrong type. Writers since Locksmith 5.2 add
+`signed`. The field is inside the encrypted metadata and is covered by the header commitment.
+An older file can omit it. Readers of those files must still check for signature frames.
 
 Since Locksmith 5.1, a writer adds `pad` as the last field. It sets the length of `pad` so that the
 metadata JSON is 1024, 2048, 4096, 8192, 16384, 32768 or 65536 bytes long. Above 65536 bytes, the
@@ -274,9 +288,8 @@ character is one byte. Older readers ignore `pad`, because they ignore unknown f
 
 `to` lists the recipients the signer addressed a signed file to: an array of 1 to 64 base64 32-byte
 entries, each `SHA-256("locksmith/v2/recipient" || 0x00 || key)` where `key` is a recipient's raw
-encryption key exactly as in section 9 (the 32-byte X25519 key, or the 1216-byte X25519 || ML-KEM-768
-key, with no prefix or checksum), the bytes its slot was made for: for an SSH Ed25519 recipient, its
-converted X25519 key, and for an SSH RSA recipient, its wire encoding (section 3). A writer lists only real recipients
+encryption key exactly as in section 9, without a prefix or checksum. An SSH Ed25519 recipient uses its
+converted X25519 key and an SSH RSA recipient uses its wire encoding (section 3). A writer lists only real recipients
 (never decoys), writes `to` only in a signed file, and refuses it for a file with no recipient slots: a
 password or keyfile has no key to list. The list keeps the signer's original intent: changing the slots
 later (section 3) leaves it as it was.
@@ -325,16 +338,19 @@ content.
 | `locksmith1` | X25519 public key | 32 |
 | `locksmith2` | X25519 key (32) \|\| ML-KEM-768 key (1184) | 1216 |
 | `locksmith3` | X25519 key (32) \|\| ML-KEM-768 key (1184) \|\| Ed25519 key (32) \|\| ML-DSA-65 key (1952) | 3200 |
+| `locksmith4` | X25519 key (32) \|\| ML-KEM-1024 key (1568) | 1600 |
+| `locksmith5` | X25519 key (32) \|\| ML-KEM-1024 key (1568) \|\| Ed25519 key (32) \|\| ML-DSA-87 key (2592) | 4224 |
 
 A `locksmith3` key also verifies signatures (sections 13 and 14). Encrypting to it uses its first 1216
-bytes exactly as a `locksmith2` key: in a hybrid slot, `rpk` is those 1216 bytes. Readers reject
+bytes exactly as a `locksmith2` key. A `locksmith5` key uses its first 1600 bytes exactly as a
+`locksmith4` key. Readers reject
 low-order X25519 points and malformed ML-KEM keys. The fingerprint is the first 32 hex digits (128
 bits) of SHA-256(raw), in eight groups of four, so it covers every key in `raw`. Locksmith 4 and
 earlier showed only the first 20 digits (80 bits), which are the first five groups of the same
 fingerprint. Adding signing keys to an identity
 therefore gives it a new fingerprint, which contacts check once.
 
-A `locksmith3` key is too large for a QR code. Its QR code holds only its hash, as
+For `locksmith3`, `locksmith4` and `locksmith5`, the QR code represents its hash as
 `LOCKSMITH3:FP:` followed by the 64 uppercase hex digits of SHA-256(raw). The key itself travels as
 text; whoever receives it compares its SHA-256 with the scanned hash (the first 32 digits are the
 fingerprint). `locksmith1` and `locksmith2` QR codes hold the whole key text.
@@ -342,14 +358,16 @@ fingerprint). `locksmith1` and `locksmith2` QR codes hold the whole key text.
 ## 10. Identity backups
 
 **Backup file** (JSON): `{"locksmith-identity": 1, "name", "public", "created", "private" | "locked"}`.
-`private` is base64 of the raw private key: 32 bytes (X25519) or 96 bytes (X25519 key || 64-byte
-ML-KEM-768 seed). `locked` is `{"kdf": "argon2id", "p", "salt", "n", "c"}` with
+`private` is base64 of the raw private key. X25519 uses 32 bytes. X25519 + ML-KEM-768 uses
+the 32-byte X25519 key followed by a 64-byte seed. X25519 + ML-KEM-1024 uses the same field
+sizes with an ML-KEM-1024 seed, followed by the two bytes `00 01`.
+`locked` is `{"kdf": "argon2id", "p", "salt", "n", "c"}` with
 `c = AES-256-GCM(Argon2id(NFC(passphrase), salt, p), n, raw, aad = "locksmith/v1/identity")`.
 
 **Backup words**: the raw private key followed by `SHA-256("locksmith/v1/backup-words" || raw)[0..4]`,
 written as proquints: each 16 bits, big-endian, becomes consonant-vowel-consonant-vowel-consonant from
-`bdfghjklmnprstvz` (4 bits) and `aiou` (2 bits). That is 18 words for a classical key and 50 for a
-hybrid one. The words are the private key, with no passphrase.
+`bdfghjklmnprstvz` (4 bits) and `aiou` (2 bits). A classical key uses 18 words, ML-KEM-768 uses 50,
+and ML-KEM-1024 uses 51. The words are the private key, with no passphrase.
 
 **Paper backup**: a printed page with the backup words and a QR code holding
 `LOCKSMITH-ID1:` followed by the base32 (RFC 4648, upper case, no padding) of the same bytes the
@@ -394,18 +412,18 @@ not listed.
 
 ## 13. Signing keys
 
-Only hybrid identities sign. Their two signing keys are derived from the 96-byte raw private key
+Only hybrid identities sign. Their two signing keys are derived from the full raw private key
 (section 10):
 
 ```
 ed25519 seed   = HKDF(raw, 32, salt = empty, "locksmith/v1/sig/ed25519")
 ml-dsa-65 seed = HKDF(raw, 32, salt = empty, "locksmith/v1/sig/ml-dsa-65")
+ml-dsa-87 seed = HKDF(raw, 32, salt = empty, "locksmith/v1/sig/ml-dsa-87")
 ```
 
-The Ed25519 seed is an RFC 8032 private key. The ML-DSA-65 seed is the 32-byte FIPS 204 key
-generation seed ξ (`ML-DSA.KeyGen_internal`). The identity's `locksmith3` public key (section 9) is its
-`locksmith2` key followed by the two public keys. The labels carry the version: a different derivation
-would use new labels and a new key prefix.
+The Ed25519 seed is an RFC 8032 private key. The ML-DSA seed is the 32-byte FIPS 204 key
+generation seed ξ (`ML-DSA.KeyGen_internal`). The 96-byte profile uses ML-DSA-65 and
+the 98-byte profile uses ML-DSA-87. Section 9 specifies the composition of each public key.
 
 A classical identity (32-byte raw key) has no signing keys. Its raw key is only an X25519 key, which a
 quantum computer could recover from the public key, together with every key derived from it: an
@@ -418,13 +436,13 @@ A signature is a separate file, by convention the signed file's name plus `.lsig
 
 ```
 magic     8 bytes   "LOCKSIG" 0x01
-alg       u8        1 = Ed25519 + ML-DSA-65
+alg       u8        1 = Ed25519 + ML-DSA-65, 3 = Ed25519 + ML-DSA-87
 created   u64       when it was signed (Unix seconds), as the signer's clock said; 0: not said
-key_id    32 bytes  SHA-256 of the signer's locksmith3 raw key (section 9)
+key_id    32 bytes  SHA-256 of the signer's complete raw public key (section 9)
 clen      u16       comment length, at most 1024
 comment   clen bytes of UTF-8
 sig_ed    64 bytes  Ed25519 signature
-sig_ml    3309 bytes ML-DSA-65 signature
+sig_ml    3309 or 4627 bytes, for alg 1 or 3 respectively
 ```
 
 Its text form, which is what Locksmith writes and reads:
@@ -440,10 +458,10 @@ base64 of the signature, in lines of 64 characters
 ```
 M      = "locksmith/v1/sig/file" || 0x00 || head || SHA-512(signed file)
 sig_ed = Ed25519.Sign(ed25519 key, M)                                   (RFC 8032, pure)
-sig_ml = ML-DSA-65.Sign(ml-dsa-65 key, M, ctx = "locksmith/v1/sig")     (FIPS 204, hedged or deterministic)
+sig_ml = ML-DSA.Sign(ml-dsa key, M, ctx = "locksmith/v1/sig")           (FIPS 204, hedged or deterministic)
 ```
 
-Because `head` contains `key_id`, each part is bound to the whole `locksmith3` key, so neither can be
+Because `head` contains `key_id`, each part is bound to the whole public key, so neither can be
 moved to a key that shares only one of its halves.
 
 The comment is one line chosen by the signer (it may be empty): valid UTF-8 with no characters in
@@ -452,9 +470,10 @@ the Unicode categories Cc, Cf, Zl or Zp.
 A reader:
 
 1. Accepts at most 16 KiB of text, ignores whitespace inside the body, and decodes the base64.
-2. Rejects the signature unless the magic matches, `alg` is 1, `clen` is at most 1024, the comment
-   follows the rule above, and the length is exactly `3424 + clen` bytes.
-3. Finds the `locksmith3` key whose SHA-256 equals `key_id`. Without it, the signature can't be
+2. Rejects the signature unless the magic matches, `alg` is 1 or 3, `clen` is at most 1024, the
+   comment follows the rule above, and the length is exactly `3424 + clen` or `4742 + clen` bytes
+   according to `alg`.
+3. Finds the `locksmith3` or `locksmith5` key whose SHA-256 equals `key_id`. Without it, the signature can't be
    checked, and the reader says so (it may show `key_id`'s first 32 hex digits as the fingerprint the
    signature claims, never as the signer's). A key of any other kind never verifies a signature, whatever `alg` says.
 4. Accepts the signature only if both `sig_ed` and `sig_ml` verify over `M`.
@@ -471,7 +490,7 @@ order across the signature frames (kind 3, section 6), each block at most `chunk
 ```
 M      = LABEL || "sig/locked" || 0x00 || head || SHA-256(fixed header bytes) || SHA-512(content)
 sig_ed = Ed25519.Sign(ed25519 key, M)
-sig_ml = ML-DSA-65.Sign(ml-dsa-65 key, M, ctx = LABEL || "sig")
+sig_ml = ML-DSA.Sign(ml-dsa key, M, ctx = LABEL || "sig")
 ```
 
 A writer that strips metadata writes `created` = 0, as it leaves out the metadata's `created`.
@@ -484,9 +503,9 @@ it too, and it still verifies; a signature says who signed the content, not whom
 
 A reader, after every frame has authenticated:
 
-1. Joins the signature blocks; anything but exactly 3424 bytes that parse as section 14 with `alg` 1
-   and `clen` 0 makes the file invalid.
-2. Looks for the `locksmith3` key whose SHA-256 equals `key_id` among the keys it trusts (its contacts
+1. Joins the signature blocks and parses the result as in section 14 with `clen` 0. The expected
+   size is 3424 bytes for `alg` 1 and 4742 bytes for `alg` 3.
+2. Looks for the complete public key whose SHA-256 equals `key_id` among the keys it trusts (its contacts
    and its own identities). Without one, the file still opens, but nothing about the signature has been
    checked: `key_id` is only a claim that anyone can write. A reader may show the fingerprint it names,
    but only as a claim, never as the signer.

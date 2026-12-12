@@ -15,8 +15,8 @@ Windows. You build it as one AppImage or one Windows `.exe`.
   or a cascade of two or three ciphers.
 - **Flexible access:** a password, a keyfile, public keys for one or more recipients, or a
   combination. You can change the access later without encrypting the data again.
-- **Post-quantum keys:** new identities use X25519 + ML-KEM-768 to encrypt and Ed25519 + ML-DSA-65 to
-  sign.
+- **Post-quantum keys:** identities use X25519 + ML-KEM-768 for encryption and Ed25519 + ML-DSA-65
+  for signatures by default. A higher-strength profile offers ML-KEM-1024 and ML-DSA-87.
 - **Private by default:** size padding, decoy recipient slots and padded metadata. Hidden file names
   and removal of photo metadata are also available.
 - **Signatures:** sign a file inside its encryption, or make a detached `.lsig` file. Locksmith also

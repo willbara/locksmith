@@ -30,7 +30,7 @@ class Codec:
     compress: Callable[[bytes, int], bytes]
     new_decompressor: Callable[[], object]
 
-    def decompress(self, data: bytes, limit: int) -> bytes:
+    def decompress(self, data: bytes | memoryview, limit: int) -> bytes:
         """Decompress one complete stream, refusing to produce more than ``limit``
         bytes so a crafted chunk cannot expand into gigabytes of memory."""
         d = self.new_decompressor()
@@ -53,7 +53,9 @@ CODECS["zstd"] = Codec(
     "zstd", "Zstandard",
     {"fast": 1, "balanced": 6, "max": 19},
     lambda d, lvl: _zstd.compress(d, level=lvl),
-    _zstd.ZstdDecompressor,
+    # Locksmith supports independent chunks of at most 64 MiB. Refuse a stream
+    # asking Zstandard to reserve a larger history window.
+    lambda: _zstd.ZstdDecompressor(options={_zstd.DecompressionParameter.window_log_max: 26}),
 )
 
 CODECS["zlib"] = Codec(

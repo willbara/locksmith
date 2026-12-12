@@ -46,6 +46,7 @@ import time
 import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
@@ -308,7 +309,10 @@ def publish_new(src: Path, wanted: Path) -> Path:
 
 
 def _read_full(f: BinaryIO, n: int) -> bytes:
-    buf = bytearray()
+    data = f.read(n)
+    if len(data) == n or not data:
+        return data
+    buf = bytearray(data)
     while len(buf) < n:
         part = f.read(n - len(buf))
         if not part:
@@ -407,7 +411,7 @@ def _created(opts: EncryptOptions, now: int) -> dict:
 
 def _option_meta(opts: EncryptOptions) -> dict:
     """Metadata that comes from the options: the note and the recipient list."""
-    meta = {}
+    meta = {"signed": opts.signer is not None}
     if opts.note:
         meta["note"] = opts.note
     if opts.address_to:
@@ -603,7 +607,12 @@ def _password_slot(password: str | None, keyfile: str | None, kdf: str, preset: 
                    fmt: Format) -> dict:
     kf_hash = hash_keyfile(keyfile) if keyfile else None
     psalt = kdfmod.new_salt()
-    params = kdfmod.params_for(kdf, preset)
+    # The empty password is public. A keyfile guess costs the same once an attacker
+    # computes that fixed KDF result, so stretching a known input only costs the reader.
+    if keyfile and not password and fmt.version >= 2:
+        kdf, params = "pbkdf2-sha512", {"i": 1}
+    else:
+        params = kdfmod.params_for(kdf, preset)
     kek = _password_kek(password, kf_hash, psalt, kdf, params, fmt)
     nonce, wrapped = _wrap(kek, dek, b"pw", fmt)
     return {"t": "pw", "kdf": kdf, "p": params, "salt": _b64(psalt), "kf": bool(kf_hash),
@@ -1005,6 +1014,9 @@ def _nonce(prefix: bytes, index: int, final: bool) -> bytes:
     return prefix + U32.pack(index) + (b"\x01" if final else b"\x00")
 
 
+FRAME_BATCH_BYTES = 32 << 20
+
+
 def _encrypt_stream(src: BinaryIO, total: int, out: BinaryIO, head: _Written,
                     opts: EncryptOptions, codec_id: str, chk: _Checker,
                     max_input: int | None = None):
@@ -1016,7 +1028,7 @@ def _encrypt_stream(src: BinaryIO, total: int, out: BinaryIO, head: _Written,
     codec = comp.CODECS.get(codec_id)
     level = codec.levels[opts.level] if codec else 0
     threads = auto_threads(opts.threads)
-    batch = max(1, min(threads * 2, (256 << 20) // chunk))
+    batch = max(1, min(threads * 2, FRAME_BATCH_BYTES // chunk))
     compressing = codec is not None
 
     def make_frame(block: bytes) -> bytes:
@@ -1044,7 +1056,8 @@ def _encrypt_stream(src: BinaryIO, total: int, out: BinaryIO, head: _Written,
     pending: bytes | None = None
     started = time.monotonic()
 
-    with ThreadPoolExecutor(threads) as pool:
+    with (ThreadPoolExecutor(min(threads, batch)) if threads > 1 and total > chunk else nullcontext()) as pool:
+        process = pool.map if pool else map
         while True:
             chk.check()
             blocks = []
@@ -1064,7 +1077,7 @@ def _encrypt_stream(src: BinaryIO, total: int, out: BinaryIO, head: _Written,
             if max_input is not None and done > max_input:
                 raise armor_too_large()
 
-            frames = list(pool.map(make_frame, blocks))
+            frames = list(process(make_frame, blocks) if compressing else map(make_frame, blocks))
             # Adaptive compression: give up early on incompressible data.
             if compressing and index == 0 and pending is None:
                 raw = sum(map(len, blocks))
@@ -1077,7 +1090,7 @@ def _encrypt_stream(src: BinaryIO, total: int, out: BinaryIO, head: _Written,
             pending = frames.pop()
             if frames:
                 items = [(index + i, fr, False) for i, fr in enumerate(frames)]
-                for ct in pool.map(seal, items):
+                for ct in process(seal, items):
                     write(ct)
                 index += len(frames)
                 payload += sum(map(len, frames))
@@ -1155,9 +1168,9 @@ def _decrypt_stream(f: BinaryIO, total: int, header: dict, raw_header: bytes,
     codec = comp.CODECS.get(meta.get("comp", "none"))
     limit = chunk + FRAME_HDR.size + keys.cipher.suite.overhead
     threads = auto_threads(threads)
-    batch = max(1, min(threads * 2, (256 << 20) // chunk))
+    batch = max(1, min(threads * 2, FRAME_BATCH_BYTES // chunk))
 
-    def open_frame(item) -> tuple[int, bytes]:
+    def open_frame(item) -> tuple[int, bytes | memoryview]:
         idx, ct, final = item
         if idx >= MAX_FRAMES:
             raise CorruptedError("The file has too many chunks.")
@@ -1171,11 +1184,11 @@ def _decrypt_stream(f: BinaryIO, total: int, header: dict, raw_header: bytes,
             raise CorruptedError("A chunk is malformed.")
         kind, n = FRAME_HDR.unpack_from(frame)
         end = FRAME_HDR.size + n
-        block = frame[FRAME_HDR.size:end]
         # Everything after the block is padding and must be zero; a padding frame
         # carries no block. The writer never does otherwise, so reject any other layout.
-        if len(block) != n or frame.count(0, end) != len(frame) - end or (kind == KIND_PAD and n):
+        if end > len(frame) or frame.count(0, end) != len(frame) - end or (kind == KIND_PAD and n):
             raise CorruptedError("A chunk is malformed.")
+        block = memoryview(frame)[FRAME_HDR.size:end]
         if kind == KIND_COMPRESSED:
             if codec is None:
                 raise CorruptedError("Unknown compression method.")
@@ -1188,11 +1201,13 @@ def _decrypt_stream(f: BinaryIO, total: int, header: dict, raw_header: bytes,
     written = 0
     stage = 0           # frames come in order: content (0), padding (1), signature (2)
     seen = 0
-    content_hash = hashlib.sha512()
+    signed = meta.get("signed") if keys.fmt.version >= 2 else False
+    content_hash = hashlib.sha512() if signed is not False else None
     signature = bytearray()
     started = time.monotonic()
     it = _frames(f, limit)
-    with ThreadPoolExecutor(threads) as pool:
+    with (ThreadPoolExecutor(min(threads, batch)) if threads > 1 and total > chunk else nullcontext()) as pool:
+        process = pool.map if pool else map
         while True:
             chk.check()
             items = []
@@ -1202,7 +1217,7 @@ def _decrypt_stream(f: BinaryIO, total: int, header: dict, raw_header: bytes,
                     break
             if not items:
                 break
-            opened = list(pool.map(open_frame, items))
+            opened = list(process(open_frame, items))
             if space is not None:
                 space.need(sum(len(plain) for kind, plain in opened if kind in (KIND_RAW, KIND_COMPRESSED)))
             for kind, plain in opened:
@@ -1212,6 +1227,8 @@ def _decrypt_stream(f: BinaryIO, total: int, header: dict, raw_header: bytes,
                 seen += 1
                 stage = frame_stage
                 if kind == KIND_SIG:
+                    if signed is False:
+                        raise CorruptedError("Unexpected signature in an unsigned file.")
                     signature += plain
                     if len(signature) > signing.MAX_LOCKED_LEN:
                         raise CorruptedError("The file's signature is damaged.")
@@ -1220,13 +1237,16 @@ def _decrypt_stream(f: BinaryIO, total: int, header: dict, raw_header: bytes,
                     if max_output is not None and written > max_output:
                         raise CorruptedError(f"The content is larger than {max_output >> 20} MiB, "
                                              "the limit for messages opened in memory.")
-                    content_hash.update(plain)
+                    if content_hash is not None:
+                        content_hash.update(plain)
                     out.write(plain)
             index += len(items)
             pos = f.tell() if f.seekable() else 0
             rate = pos / max(time.monotonic() - started, 1e-6)
             chk.report(min(pos / total, 1.0) if total else None, f"Decrypting · {_rate(rate)}")
-    return content_hash.digest(), bytes(signature)
+    if signed is True and not signature:
+        raise CorruptedError("The file's signature is missing.")
+    return content_hash.digest() if content_hash is not None else b"", bytes(signature)
 
 
 def _rate(bps: float) -> str:

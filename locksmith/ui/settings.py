@@ -14,7 +14,7 @@ DEFAULTS = {
     "suite": "aes-256-gcm",
     "preset": "balanced",
     "kdf": "argon2id",
-    "compression": "auto",
+    "compression": "none",
     "level": "balanced",
     "chunk_size": 1 << 20,
     "padding": "padme",
@@ -52,7 +52,7 @@ def _valid(key, value) -> bool:
         return isinstance(value, bool)
     if key in ALLOWED:
         try:
-            return not isinstance(value, bool) and value in ALLOWED[key]
+            return type(value) is type(default) and value in ALLOWED[key]
         except TypeError:  # unhashable value such as a list
             return False
     return isinstance(value, type(default))
